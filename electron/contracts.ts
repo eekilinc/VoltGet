@@ -16,6 +16,17 @@ export interface DownloadOptions {
   asAudio?: boolean;
   formatId?: string;
   isAudioOnly?: boolean;
+  clipStart?: string;
+  clipEnd?: string;
+  subtitleLang?: string;
+  embedSubtitles?: boolean;
+  subtitleOnly?: boolean;
+  audioLang?: string;
+  container?: 'mp4' | 'mkv' | 'webm';
+  embedThumbnail?: boolean;
+  allowPlaylist?: boolean;
+  isLive?: boolean;
+  urlRefreshed?: boolean;
   [key: string]: unknown;
 }
 export interface Job {
@@ -104,6 +115,20 @@ export interface MediaFormat {
   isAudioOnly?: boolean;
   [key: string]: unknown;
 }
+export interface RemoteZipEntry {
+  name: string;
+  compressedSize: number;
+  uncompressedSize: number;
+  compressionMethod: number;
+  localHeaderOffset: number;
+  crc32: number;
+  isDirectory: boolean;
+}
+export interface RemoteZipInspectResult {
+  url: string;
+  totalSize: number;
+  entries: RemoteZipEntry[];
+}
 export interface AnalysisResult {
   title: string;
   thumbnail: string;
@@ -111,6 +136,9 @@ export interface AnalysisResult {
   uploader: string;
   formats: MediaFormat[];
   extractor: string;
+  isLive?: boolean;
+  subtitles?: Array<{ lang: string; name: string; auto?: boolean }>;
+  audioLanguages?: Array<{ lang: string; label: string; formatId: string }>;
   [key: string]: unknown;
 }
 type Listen<T> = (callback: (data: T) => void) => () => void;
@@ -126,6 +154,25 @@ export interface DesktopApi {
   resumeDownload(payload: string | { id: string; opts?: DownloadOptions }): Promise<StartResult>;
   cancelDownload(id: string): Promise<boolean>;
   pauseDownload(id: string): Promise<boolean>;
+  stopAndKeepDownload(id: string): Promise<{ success: boolean; error?: string }>;
+  refreshDownloadUrl(payload: {
+    id: string;
+    newUrl: string;
+    cookie?: string;
+    opts?: DownloadOptions;
+  }): Promise<StartResult>;
+  inspectRemoteZip(url: string): Promise<RemoteZipInspectResult>;
+  downloadRemoteZipEntries(payload: {
+    url: string;
+    entries: RemoteZipEntry[];
+    outDir?: string;
+  }): Promise<{
+    success: boolean;
+    count: number;
+    files: Array<{ name: string; filePath: string; size: number }>;
+  }>;
+  toggleMiniMode(show?: boolean): Promise<{ visible: boolean }>;
+  getMiniModeState(): Promise<{ visible: boolean }>;
   pauseAllDownloads(): Promise<number>;
   resumeAllDownloads(): Promise<number>;
   selectFolder(): Promise<string | null>;

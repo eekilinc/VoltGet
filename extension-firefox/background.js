@@ -40,6 +40,7 @@ let lastTokenAutoFetchAt = 0;
 
 const sentUrlCache = new Map();
 const interceptedDownloadUrls = new Map();
+const altBypassState = { lastAt: 0, urls: new Map() };
 const tabMediaMap = new Map(); // tabId -> Array<{ url, type, time }>
 const domainMediaMap = new Map(); // domain -> Array<{ url, type, time }>
 const tabLastDomainMap = new Map(); // tabId -> domain
@@ -1017,6 +1018,159 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return false;
   }
 
+  if (msg?.type === 'alt_bypass') {
+    const now = Date.now();
+    altBypassState.lastAt = now;
+    if (typeof msg.url === 'string' && msg.url) {
+      altBypassState.urls.set(msg.url.split('#')[0], now);
+      if (altBypassState.urls.size > 40) {
+        const firstKey = altBypassState.urls.keys().next().value;
+        if (firstKey) altBypassState.urls.delete(firstKey);
+      }
+    }
+    sendResponse({ ok: true });
+    return false;
+  }
+
+  if (msg?.type === 'get_overlay_prefs') {
+    (async () => {
+      try {
+        const dom = cleanDomain(msg.domain || sender?.tab?.url || '');
+        const key = dom ? `overlayPos_${dom}` : '';
+        const res = await chrome.storage.local.get(
+          key ? [key, 'hideOverlayInFullscreen'] : ['hideOverlayInFullscreen']
+        );
+        sendResponse({
+          corner: (key && res[key]) || 'top-right',
+          hideInFullscreen: !!res.hideOverlayInFullscreen,
+        });
+      } catch {
+        sendResponse({ corner: 'top-right', hideInFullscreen: false });
+      }
+    })();
+    return true;
+  }
+
+  if (msg?.type === 'set_overlay_prefs') {
+    (async () => {
+      try {
+        const patch = {};
+        const dom = cleanDomain(msg.domain || sender?.tab?.url || '');
+        if (dom && typeof msg.corner === 'string') {
+          patch[`overlayPos_${dom}`] = msg.corner;
+        }
+        if (typeof msg.hideInFullscreen === 'boolean') {
+          patch.hideOverlayInFullscreen = msg.hideInFullscreen;
+        }
+        if (Object.keys(patch).length > 0) {
+          await chrome.storage.local.set(patch);
+        }
+        sendResponse({ ok: true });
+      } catch {
+        sendResponse({ ok: false });
+      }
+    })();
+    return true;
+  }
+
+  if (msg?.type === 'video_lookup') {
+    (async () => {
+      try {
+        let token = (await chrome.storage.local.get('pairingToken')).pairingToken || '';
+        if (!token) token = (await tryNativeAutoPair(false)) || '';
+        if (!token) {
+          sendResponse({ ok: false, reason: 'unauthorized' });
+          return;
+        }
+        const targetUrl = normalizeToMasterPlaylist(msg.url || '');
+        if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) {
+          sendResponse({ ok: false, reason: 'invalid_url' });
+          return;
+        }
+        const r = await fetchWithTimeout(
+          `${DESKTOP_HOST}/video-lookup`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: 'Bearer ' + token,
+            },
+            body: JSON.stringify({
+              url: targetUrl,
+              pageUrl: msg.pageUrl || sender?.tab?.url || '',
+              title: msg.title || '',
+            }),
+          },
+          28000
+        );
+        if (r.status === 401) {
+          sendResponse({ ok: false, reason: 'unauthorized' });
+          return;
+        }
+        if (!r.ok) {
+          sendResponse({ ok: false, reason: 'error' });
+          return;
+        }
+        markDesktopAlive();
+        const json = await r.json();
+        sendResponse(json);
+      } catch {
+        sendResponse({ ok: false, reason: 'offline' });
+      }
+    })();
+    return true;
+  }
+
+  if (msg?.type === 'quick_download') {
+    (async () => {
+      try {
+        let token = (await chrome.storage.local.get('pairingToken')).pairingToken || '';
+        if (!token) token = (await tryNativeAutoPair(false)) || '';
+        if (!token) {
+          sendResponse({ ok: false, reason: 'unauthorized' });
+          return;
+        }
+        const payload = { ...(msg.data || {}) };
+        payload.url = normalizeToMasterPlaylist(payload.url || '');
+        try {
+          const cookieTarget = payload.pageUrl || payload.url;
+          if (cookieTarget && chrome.cookies?.getAll) {
+            const cookies = await chrome.cookies.getAll({ url: cookieTarget });
+            if (Array.isArray(cookies) && cookies.length > 0) {
+              payload.cookie = cookies.map(c => `${c.name}=${c.value}`).join('; ');
+            }
+          }
+        } catch {}
+        const r = await fetchWithTimeout(
+          `${DESKTOP_HOST}/quick-download`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: 'Bearer ' + token,
+            },
+            body: JSON.stringify(payload),
+          },
+          6000
+        );
+        if (r.status === 401) {
+          sendResponse({ ok: false, reason: 'unauthorized' });
+          return;
+        }
+        if (!r.ok) {
+          sendResponse({ ok: false, reason: 'error' });
+          return;
+        }
+        markDesktopAlive();
+        const json = await r.json();
+        sendResponse({ ok: true, ...json });
+      } catch {
+        sendResponse({ ok: false, reason: 'offline' });
+      }
+    })();
+    return true;
+  }
+
   if (msg?.type === 'user_request_download') {
     (async () => {
       try {
@@ -1025,7 +1179,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           VIDEO_PORTAL_RE.test(downloadData.pageUrl || '') ||
           VIDEO_PORTAL_RE.test(downloadData.url || '') ||
           (downloadData.url && downloadData.url.includes('googlevideo.com'));
-        if (isVideoPortal) {
+        if (isVideoPortal && !downloadData.resolvedVideoUrl) {
           if (downloadData.pageUrl && VIDEO_PORTAL_RE.test(downloadData.pageUrl)) {
             downloadData.url = downloadData.pageUrl;
           } else if (sender?.tab?.url && VIDEO_PORTAL_RE.test(sender.tab.url)) {
@@ -1115,8 +1269,18 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
 });
 
 // Güvenli Tarayıcı İndirme Devralma (Yalnızca VoltGet bağlı ve yakalama açıkken!)
+function isAltBypassed(url) {
+  const now = Date.now();
+  if (now - altBypassState.lastAt < 5000) return true;
+  const clean = (url || '').split('#')[0];
+  const at = altBypassState.urls.get(clean);
+  if (at && now - at < 8000) return true;
+  return false;
+}
+
 function shouldInterceptDownload(url, referrer) {
   if (!settingsCache.captureEnabled || !settingsCache.interceptDownloads) return false;
+  if (isAltBypassed(url)) return false;
   if (!isDesktopConnected()) return false;
   if (isDomainExcluded(referrer || url)) return false;
   if (

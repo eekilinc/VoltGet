@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  Archive,
   Download,
   Folder,
   Layers,
@@ -41,6 +42,9 @@ type Info = {
   duration: number;
   uploader: string;
   extractor: string;
+  isLive?: boolean;
+  subtitles?: Array<{ lang: string; name: string; auto?: boolean }>;
+  audioLanguages?: Array<{ lang: string; label: string; formatId: string }>;
   formats: Format[];
 };
 
@@ -79,6 +83,32 @@ export default function NewDownloadModal({
   const [expectedHash, setExpectedHash] = useState('');
   const [hashAlgorithm, setHashAlgorithm] = useState<'sha256' | 'md5' | 'sha1'>('sha256');
   const [targetDir, setTargetDir] = useState(outDir);
+  // Paket 2: Video Seçenekleri
+  const [clipStart, setClipStart] = useState('');
+  const [clipEnd, setClipEnd] = useState('');
+  const [subtitleLang, setSubtitleLang] = useState('none');
+  const [embedSubtitles, setEmbedSubtitles] = useState(true);
+  const [subtitleOnly, setSubtitleOnly] = useState(false);
+  const [audioLang, setAudioLang] = useState('');
+  const [container, setContainer] = useState<'mp4' | 'mkv' | 'webm'>('mp4');
+  const [embedThumbnail, setEmbedThumbnail] = useState(false);
+  // Paket 3: Uzak ZIP Seçici Önizleme
+  const [zipLoading, setZipLoading] = useState(false);
+  const [zipInfo, setZipInfo] = useState<{
+    url: string;
+    totalSize: number;
+    entries: Array<{
+      name: string;
+      compressedSize: number;
+      uncompressedSize: number;
+      compressionMethod: number;
+      localHeaderOffset: number;
+      crc32: number;
+      isDirectory: boolean;
+    }>;
+  } | null>(null);
+  const [selectedZipNames, setSelectedZipNames] = useState<Set<string>>(new Set());
+  const [zipDownloading, setZipDownloading] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -168,6 +198,15 @@ export default function NewDownloadModal({
         title: info?.title,
         speedLimitKB: speedLimitKB > 0 ? speedLimitKB : undefined,
         segments,
+        clipStart: clipStart.trim() || undefined,
+        clipEnd: clipEnd.trim() || undefined,
+        subtitleLang: subtitleLang !== 'none' ? subtitleLang : undefined,
+        embedSubtitles: subtitleLang !== 'none' && !subtitleOnly ? embedSubtitles : undefined,
+        subtitleOnly: subtitleOnly || undefined,
+        audioLang: audioLang || undefined,
+        container: !asAudio ? container : undefined,
+        embedThumbnail: embedThumbnail || undefined,
+        isLive: info?.isLive || undefined,
       });
       toast.success(t('statusDownloading') || 'İndirme kuyruğa eklendi');
       onClose();
@@ -214,6 +253,45 @@ export default function NewDownloadModal({
     } catch {}
   }
 
+  async function handleInspectZip() {
+    const u = url.trim();
+    if (!u || !window.api?.inspectRemoteZip) return;
+    setError('');
+    setZipLoading(true);
+    setZipInfo(null);
+    try {
+      const res = await window.api.inspectRemoteZip(u);
+      setZipInfo(res);
+      setSelectedZipNames(new Set(res.entries.map(e => e.name)));
+      toast.success(`ZIP içinde ${res.entries.length} dosya bulundu`);
+    } catch (e: any) {
+      setError(`Uzak ZIP önizlenemedi: ${String(e?.message || e)}`);
+    } finally {
+      setZipLoading(false);
+    }
+  }
+
+  async function handleDownloadSelectedZip() {
+    if (!zipInfo || selectedZipNames.size === 0 || zipDownloading) return;
+    setZipDownloading(true);
+    setError('');
+    try {
+      const picked = zipInfo.entries.filter(e => selectedZipNames.has(e.name));
+      const res = await window.api.downloadRemoteZipEntries({
+        url: zipInfo.url,
+        entries: picked,
+        outDir: targetDir || outDir,
+      });
+      toast.success(`${res.count} dosya ZIP arşivinden seçilerek indirildi`);
+      onClose();
+    } catch (e: any) {
+      setError(`ZIP dosyaları indirilemedi: ${String(e?.message || e)}`);
+    } finally {
+      setZipDownloading(false);
+    }
+  }
+
+  const looksLikeZip = /\.zip($|\?)/i.test(url.trim());
   const videoFormats = info?.formats?.filter(f => !f.isAudioOnly && f.height > 0) || [];
   const audioFormats = info?.formats?.filter(f => f.isAudioOnly) || [];
 
@@ -453,8 +531,191 @@ export default function NewDownloadModal({
                       {loading ? t('scanningState') || 'Analiz...' : t('analyzeBtn') || 'Analiz Et'}
                     </span>
                   </button>
+
+                  {looksLikeZip && (
+                    <button
+                      type="button"
+                      onClick={handleInspectZip}
+                      disabled={zipLoading || !url.trim()}
+                      title="Tüm ZIP'i indirmeden içindeki dosyaları gör ve seçerek indir"
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 6,
+                        padding: '0 12px',
+                        background: 'var(--panel-2)',
+                        border: '1px solid var(--accent-solid)',
+                        borderRadius: 10,
+                        color: 'var(--accent-solid)',
+                        fontSize: 12,
+                        fontWeight: 700,
+                      }}
+                    >
+                      {zipLoading ? (
+                        <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
+                      ) : (
+                        <Archive size={14} />
+                      )}
+                      <span>ZIP Önizle</span>
+                    </button>
+                  )}
                 </div>
               </div>
+
+              {/* Uzak ZIP Seçici İndirme Listesi */}
+              {zipInfo && (
+                <div
+                  style={{
+                    background: 'var(--panel-2)',
+                    border: '1px solid var(--accent-solid)',
+                    borderRadius: 12,
+                    padding: 12,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                    }}
+                  >
+                    <div style={{ fontSize: 12, fontWeight: 800, color: 'var(--text-bright)' }}>
+                      📦 Uzak ZIP İçeriği ({selectedZipNames.size}/{zipInfo.entries.length} seçili •{' '}
+                      {formatBytes(zipInfo.totalSize)})
+                    </div>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSelectedZipNames(new Set(zipInfo.entries.map(e => e.name)))
+                        }
+                        style={{
+                          fontSize: 11,
+                          padding: '3px 8px',
+                          borderRadius: 6,
+                          border: '1px solid var(--border)',
+                          background: 'var(--panel-3)',
+                          color: 'var(--text)',
+                        }}
+                      >
+                        Tümünü Seç
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedZipNames(new Set())}
+                        style={{
+                          fontSize: 11,
+                          padding: '3px 8px',
+                          borderRadius: 6,
+                          border: '1px solid var(--border)',
+                          background: 'var(--panel-3)',
+                          color: 'var(--text)',
+                        }}
+                      >
+                        Temizle
+                      </button>
+                    </div>
+                  </div>
+                  <div
+                    style={{
+                      maxHeight: 160,
+                      overflowY: 'auto',
+                      border: '1px solid var(--border)',
+                      borderRadius: 8,
+                      background: 'var(--panel-3)',
+                    }}
+                  >
+                    {zipInfo.entries.map(entry => {
+                      const checked = selectedZipNames.has(entry.name);
+                      return (
+                        <label
+                          key={entry.name}
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 8,
+                            padding: '6px 10px',
+                            borderBottom: '1px solid var(--border)',
+                            fontSize: 11,
+                            cursor: 'pointer',
+                          }}
+                        >
+                          <span
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: 8,
+                              minWidth: 0,
+                              overflow: 'hidden',
+                            }}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={e => {
+                                const next = new Set(selectedZipNames);
+                                if (e.target.checked) next.add(entry.name);
+                                else next.delete(entry.name);
+                                setSelectedZipNames(next);
+                              }}
+                            />
+                            <span
+                              style={{
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                              }}
+                              title={entry.name}
+                            >
+                              {entry.name}
+                            </span>
+                          </span>
+                          <span
+                            className="tech-mono"
+                            style={{ color: 'var(--muted)', flexShrink: 0 }}
+                          >
+                            {formatBytes(entry.uncompressedSize)}
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleDownloadSelectedZip}
+                    disabled={zipDownloading || selectedZipNames.size === 0}
+                    style={{
+                      alignSelf: 'flex-end',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 6,
+                      padding: '7px 14px',
+                      borderRadius: 8,
+                      border: 0,
+                      background: 'var(--accent-solid)',
+                      color: '#fff',
+                      fontSize: 12,
+                      fontWeight: 700,
+                    }}
+                  >
+                    {zipDownloading ? (
+                      <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
+                    ) : (
+                      <Download size={14} />
+                    )}
+                    <span>
+                      {zipDownloading
+                        ? 'Çıkartılıyor...'
+                        : `Seçili ${selectedZipNames.size} Dosyayı İndir`}
+                    </span>
+                  </button>
+                </div>
+              )}
 
               {/* Hata Mesajı */}
               {error && (
@@ -707,6 +968,204 @@ export default function NewDownloadModal({
                         </div>
                       );
                     })}
+                  </div>
+                </div>
+              )}
+
+              {/* Paket 2: Video Kesit, Altyazı, Ses Dili, Kapsayıcı ve Kapak Resmi */}
+              {info && info.extractor !== 'http' && (
+                <div
+                  style={{
+                    background: 'var(--panel-2)',
+                    border: '1px solid var(--border)',
+                    borderRadius: 10,
+                    padding: 12,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 10,
+                  }}
+                >
+                  <div
+                    style={{
+                      fontSize: 11,
+                      fontWeight: 700,
+                      color: 'var(--muted)',
+                      textTransform: 'uppercase',
+                    }}
+                  >
+                    ✂️ Video Seçenekleri (Kesit, Altyazı, Ses Dili, Kapsayıcı)
+                  </div>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8 }}>
+                    <div>
+                      <div style={{ fontSize: 10, color: 'var(--muted)', marginBottom: 4 }}>
+                        Kesit Başlangıç
+                      </div>
+                      <input
+                        type="text"
+                        value={clipStart}
+                        onChange={e => setClipStart(e.target.value)}
+                        placeholder="00:30"
+                        style={{
+                          width: '100%',
+                          padding: '6px 8px',
+                          borderRadius: 8,
+                          background: 'var(--panel-3)',
+                          border: '1px solid var(--border)',
+                          color: 'var(--text)',
+                          fontSize: 12,
+                        }}
+                      />
+                    </div>
+                    <div>
+                      <div style={{ fontSize: 10, color: 'var(--muted)', marginBottom: 4 }}>
+                        Kesit Bitiş
+                      </div>
+                      <input
+                        type="text"
+                        value={clipEnd}
+                        onChange={e => setClipEnd(e.target.value)}
+                        placeholder="02:15"
+                        style={{
+                          width: '100%',
+                          padding: '6px 8px',
+                          borderRadius: 8,
+                          background: 'var(--panel-3)',
+                          border: '1px solid var(--border)',
+                          color: 'var(--text)',
+                          fontSize: 12,
+                        }}
+                      />
+                    </div>
+                    <div>
+                      <div style={{ fontSize: 10, color: 'var(--muted)', marginBottom: 4 }}>
+                        Kapsayıcı
+                      </div>
+                      <select
+                        value={container}
+                        onChange={e => setContainer(e.target.value as 'mp4' | 'mkv' | 'webm')}
+                        style={{
+                          width: '100%',
+                          padding: '6px 8px',
+                          borderRadius: 8,
+                          background: 'var(--panel-3)',
+                          border: '1px solid var(--border)',
+                          color: 'var(--text)',
+                          fontSize: 12,
+                        }}
+                      >
+                        <option value="mp4">MP4</option>
+                        <option value="mkv">MKV</option>
+                        <option value="webm">WEBM</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                    <div>
+                      <div style={{ fontSize: 10, color: 'var(--muted)', marginBottom: 4 }}>
+                        Altyazı
+                      </div>
+                      <select
+                        value={subtitleLang}
+                        onChange={e => setSubtitleLang(e.target.value)}
+                        style={{
+                          width: '100%',
+                          padding: '6px 8px',
+                          borderRadius: 8,
+                          background: 'var(--panel-3)',
+                          border: '1px solid var(--border)',
+                          color: 'var(--text)',
+                          fontSize: 12,
+                        }}
+                      >
+                        <option value="none">Altyazı yok</option>
+                        <option value="tr,en">Türkçe + İngilizce</option>
+                        <option value="all">Tüm mevcut diller</option>
+                        {(info.subtitles || []).map(s => (
+                          <option key={s.lang} value={s.lang}>
+                            {s.name} ({s.lang}){s.auto ? ' [Oto]' : ''}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <div style={{ fontSize: 10, color: 'var(--muted)', marginBottom: 4 }}>
+                        Ses Dili
+                      </div>
+                      <select
+                        value={audioLang}
+                        onChange={e => setAudioLang(e.target.value)}
+                        style={{
+                          width: '100%',
+                          padding: '6px 8px',
+                          borderRadius: 8,
+                          background: 'var(--panel-3)',
+                          border: '1px solid var(--border)',
+                          color: 'var(--text)',
+                          fontSize: 12,
+                        }}
+                      >
+                        <option value="">Varsayılan ses</option>
+                        {(info.audioLanguages || []).map(a => (
+                          <option key={a.lang} value={a.lang}>
+                            {a.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', fontSize: 11 }}>
+                    <label
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 6,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={embedThumbnail}
+                        onChange={e => setEmbedThumbnail(e.target.checked)}
+                      />
+                      <span>Kapak resmi göm</span>
+                    </label>
+                    {subtitleLang !== 'none' && (
+                      <>
+                        <label
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 6,
+                            cursor: 'pointer',
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={embedSubtitles}
+                            disabled={subtitleOnly}
+                            onChange={e => setEmbedSubtitles(e.target.checked)}
+                          />
+                          <span>Altyazıyı göm</span>
+                        </label>
+                        <label
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 6,
+                            cursor: 'pointer',
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={subtitleOnly}
+                            onChange={e => setSubtitleOnly(e.target.checked)}
+                          />
+                          <span>Sadece altyazı indir</span>
+                        </label>
+                      </>
+                    )}
                   </div>
                 </div>
               )}

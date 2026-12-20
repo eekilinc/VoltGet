@@ -40,8 +40,41 @@ export const SniffPayloadSchema = z
   })
   .passthrough();
 
+export const QuickDownloadSchema = z
+  .object({
+    url: httpUrl,
+    pageUrl: optionalPageUrl,
+    title: z.string().max(4096).nullish(),
+    filename: z.string().max(1024).nullish(),
+    cookie: z.string().max(65536).nullish(),
+    formatId: z.string().max(128).optional(),
+    asAudio: z.boolean().optional(),
+    isAudioOnly: z.boolean().optional(),
+    subtitleLang: z.string().max(64).optional(),
+    embedSubtitles: z.boolean().optional(),
+    subtitleOnly: z.boolean().optional(),
+    audioLang: z.string().max(64).optional(),
+    container: z.enum(['mp4', 'mkv', 'webm']).optional(),
+    clipStart: z.string().max(32).optional(),
+    clipEnd: z.string().max(32).optional(),
+    embedThumbnail: z.boolean().optional(),
+    allowPlaylist: z.boolean().optional(),
+    isLive: z.boolean().optional(),
+  })
+  .passthrough();
+
+export const VideoLookupSchema = z
+  .object({
+    url: httpUrl,
+    pageUrl: optionalPageUrl,
+    title: z.string().max(4096).nullish(),
+  })
+  .passthrough();
+
 export interface SniffServerDeps {
   handleIncomingSniff: (data: z.infer<typeof SniffPayloadSchema>) => Promise<void>;
+  handleVideoLookup?: (data: z.infer<typeof VideoLookupSchema>) => Promise<unknown>;
+  handleQuickDownload?: (data: z.infer<typeof QuickDownloadSchema>) => Promise<unknown>;
   getMainWindow: () => {
     isDestroyed: () => boolean;
     webContents: { send: (channel: string, data: unknown) => void };
@@ -139,7 +172,10 @@ export function createSniffServer(deps: SniffServerDeps) {
         res.writeHead(200, { 'Content-Type': 'application/json' }).end('{"ok":true}');
         return;
       }
-      if (req.method !== 'POST' || req.url !== '/sniff') {
+      const isJsonPost =
+        req.method === 'POST' &&
+        (req.url === '/sniff' || req.url === '/video-lookup' || req.url === '/quick-download');
+      if (!isJsonPost) {
         res.writeHead(404).end();
         return;
       }
@@ -157,9 +193,51 @@ export function createSniffServer(deps: SniffServerDeps) {
       req.on('end', () => {
         if (res.writableEnded) return;
         void (async () => {
-          const payload = SniffPayloadSchema.safeParse(
-            JSON.parse(Buffer.concat(chunks).toString())
-          );
+          const parsedBody = JSON.parse(Buffer.concat(chunks).toString());
+          if (req.url === '/video-lookup') {
+            if (!deps.handleVideoLookup) {
+              res.writeHead(501).end('Not implemented');
+              return;
+            }
+            const payload = VideoLookupSchema.safeParse(parsedBody);
+            if (!payload.success) {
+              res.writeHead(400).end('Invalid payload');
+              return;
+            }
+            lastActivity = Date.now();
+            const result = await deps.handleVideoLookup(payload.data);
+            if (!res.writableEnded) {
+              res
+                .writeHead(200, { 'Content-Type': 'application/json' })
+                .end(JSON.stringify(result));
+            }
+            return;
+          }
+          if (req.url === '/quick-download') {
+            if (!deps.handleQuickDownload) {
+              res.writeHead(501).end('Not implemented');
+              return;
+            }
+            const payload = QuickDownloadSchema.safeParse(parsedBody);
+            if (!payload.success) {
+              res.writeHead(400).end('Invalid payload');
+              return;
+            }
+            lastActivity = Date.now();
+            const result = await deps.handleQuickDownload(payload.data);
+            if (!res.writableEnded) {
+              res
+                .writeHead(200, { 'Content-Type': 'application/json' })
+                .end(
+                  JSON.stringify({
+                    ok: true,
+                    ...(typeof result === 'object' && result ? result : {}),
+                  })
+                );
+            }
+            return;
+          }
+          const payload = SniffPayloadSchema.safeParse(parsedBody);
           if (!payload.success) {
             res.writeHead(400).end('Invalid payload');
             return;
@@ -167,15 +245,21 @@ export function createSniffServer(deps: SniffServerDeps) {
           lastActivity = Date.now();
           await deps.handleIncomingSniff(payload.data);
           res.writeHead(200, { 'Content-Type': 'application/json' }).end('{"ok":true}');
-        })().catch(() => {
-          if (!res.writableEnded) res.writeHead(400).end('Invalid request');
+        })().catch(err => {
+          if (!res.writableEnded) {
+            const msg = err instanceof Error ? err.message : 'Invalid request';
+            const status = req.url === '/video-lookup' ? 500 : 400;
+            res
+              .writeHead(status, { 'Content-Type': 'application/json' })
+              .end(JSON.stringify({ ok: false, error: msg.slice(0, 300) }));
+          }
         });
       });
       req.on('error', () => {
         if (!res.writableEnded) res.writeHead(400).end();
       });
     });
-    server.requestTimeout = 10000;
+    server.requestTimeout = 35000;
     server.headersTimeout = 10000;
     wss = new WebSocketServer({ noServer: true, maxPayload, handleProtocols: () => 'voltget' });
     server.on('upgrade', (req, socket, head) => {

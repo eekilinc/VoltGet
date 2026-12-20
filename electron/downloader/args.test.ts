@@ -88,6 +88,32 @@ describe('args.ts', () => {
       expect(result.args).toContain('--cookies-from-browser');
       expect(result.args).toContain('chrome');
     });
+
+    it('supports Paket 2 clip sections, subtitles, embed thumbnail, and Site Rules overrides', () => {
+      const result = buildYtDlpArgs({
+        finalUrl: 'https://www.youtube.com/watch?v=abc',
+        speedLimitKB: 0,
+        isYouTube: true,
+        clipStart: '00:30',
+        clipEnd: '02:15',
+        subtitleLang: 'tr,en',
+        embedSubtitles: true,
+        embedThumbnail: true,
+        customUserAgent: 'CustomAgent/1.0',
+        customHeaders: { 'X-Test': '1' },
+        proxyUrl: 'http://127.0.0.1:8888',
+      });
+      expect(result.args).toContain('--download-sections');
+      expect(result.args).toContain('*00:30-02:15');
+      expect(result.args).toContain('--force-keyframes-at-cuts');
+      expect(result.args).toContain('--write-subs');
+      expect(result.args).toContain('--embed-subs');
+      expect(result.args).toContain('--embed-thumbnail');
+      expect(result.args).toContain('--proxy');
+      expect(result.args).toContain('http://127.0.0.1:8888');
+      expect(result.args).toContain('User-Agent:CustomAgent/1.0');
+      expect(result.args).toContain('X-Test:1');
+    });
   });
 
   describe('buildFfmpegFallbackArgs', () => {

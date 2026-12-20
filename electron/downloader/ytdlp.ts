@@ -41,9 +41,26 @@ export function buildOutputTemplate(
 
 export function appendFormatArgs(
   args: string[],
-  opts: { asAudio?: boolean; formatId?: string; isAudioOnly?: boolean }
+  opts: {
+    asAudio?: boolean;
+    formatId?: string;
+    isAudioOnly?: boolean;
+    audioLang?: string;
+    container?: 'mp4' | 'mkv' | 'webm';
+    subtitleOnly?: boolean;
+  }
 ): void {
+  if (opts.subtitleOnly) return;
+  const mergeContainer = opts.container || 'mp4';
+  const langFilter =
+    opts.audioLang && /^[a-zA-Z0-9_-]{2,16}$/.test(opts.audioLang)
+      ? `ba[language=${opts.audioLang}]/bestaudio`
+      : 'bestaudio';
+
   if (opts.asAudio) {
+    if (opts.audioLang && /^[a-zA-Z0-9_-]{2,16}$/.test(opts.audioLang)) {
+      args.push('-f', `ba[language=${opts.audioLang}]/ba/b`);
+    }
     args.push('-x', '--audio-format', 'mp3', '--audio-quality', '0');
   } else if (opts.formatId && opts.formatId !== 'best' && opts.formatId !== 'direct') {
     const isAudio = opts.isAudioOnly || opts.formatId.includes('audio');
@@ -52,11 +69,16 @@ export function appendFormatArgs(
     } else if (opts.formatId.includes('+') || opts.formatId.includes('/')) {
       args.push('-f', opts.formatId);
     } else {
-      args.push('-f', `${opts.formatId}+bestaudio/best`);
+      args.push('-f', `${opts.formatId}+${langFilter}/best`);
     }
-    args.push('--merge-output-format', 'mp4');
+    args.push('--merge-output-format', mergeContainer);
   } else {
-    args.push('-f', 'bv*+ba/b');
-    args.push('--merge-output-format', 'mp4');
+    args.push(
+      '-f',
+      opts.audioLang && /^[a-zA-Z0-9_-]{2,16}$/.test(opts.audioLang)
+        ? `bv*+ba[language=${opts.audioLang}]/bv*+ba/b`
+        : 'bv*+ba/b'
+    );
+    args.push('--merge-output-format', mergeContainer);
   }
 }

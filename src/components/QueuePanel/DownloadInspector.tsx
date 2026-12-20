@@ -59,12 +59,18 @@ export default function DownloadInspector({
   const [computedHash, setComputedHash] = useState<string>(initialComputedHash);
   const [isComputingHash, setIsComputingHash] = useState(false);
   const [verifyInput, setVerifyInput] = useState<string>(initialExpectedHash);
+  // Paket 3: Süresi dolan linki yenileme durumu
+  const [refreshOpen, setRefreshOpen] = useState(false);
+  const [refreshUrlInput, setRefreshUrlInput] = useState('');
+  const [refreshingUrl, setRefreshingUrl] = useState(false);
 
-  // Reset checksum state when switching between different downloads
+  // Reset checksum & refresh state when switching between different downloads
   useEffect(() => {
     setComputedHash(initialComputedHash);
     setVerifyInput(initialExpectedHash);
     setIsComputingHash(false);
+    setRefreshOpen(false);
+    setRefreshUrlInput('');
   }, [job?.id, initialComputedHash, initialExpectedHash]);
 
   // Simulated / detected multi-connection segments (range chunks)
@@ -794,6 +800,155 @@ export default function DownloadInspector({
               <Pause size={13} />
               <span>{t('pause')}</span>
             </button>
+          )}
+
+          {job.status === 'downloading' && !job.opts?.isHttp && (
+            <button
+              type="button"
+              onClick={async () => {
+                try {
+                  const res = await window.api?.stopAndKeepDownload?.(job.id);
+                  if (res?.success) {
+                    toast.info('Kayıt durduruluyor ve mevcut kısım kaydediliyor...');
+                  } else {
+                    toast.warning(res?.error || 'Bu indirmede desteklenmiyor');
+                  }
+                } catch (e: any) {
+                  toast.error(String(e?.message || e));
+                }
+              }}
+              title="Canlı yayını veya video kaydını şimdi durdurup o ana kadar kaydedilen dosyayı sakla"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 6,
+                padding: '6px 12px',
+                borderRadius: 6,
+                border: '1px solid var(--badge-warning-border)',
+                background: 'var(--badge-warning-bg)',
+                color: 'var(--badge-warning-text)',
+                fontSize: 11,
+                fontWeight: 700,
+              }}
+            >
+              <CheckCircle2 size={13} />
+              <span>Durdur & Kaydet</span>
+            </button>
+          )}
+
+          {(job.status === 'paused' || job.status === 'error') && (
+            <button
+              type="button"
+              onClick={async () => {
+                if (!refreshOpen) {
+                  try {
+                    const clip = await window.api?.readClipboard?.();
+                    if (clip && /^https?:\/\//i.test(clip.trim())) {
+                      setRefreshUrlInput(clip.trim());
+                    }
+                  } catch {}
+                }
+                setRefreshOpen(v => !v);
+              }}
+              title="Süresi dolan link yerine yeni bağlantıyı verip kaldığı byte'tan devam et"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 6,
+                padding: '6px 12px',
+                borderRadius: 6,
+                border: '1px solid var(--accent-solid)',
+                background: 'var(--panel-2)',
+                color: 'var(--accent-solid)',
+                fontSize: 11,
+                fontWeight: 700,
+              }}
+            >
+              <Globe size={13} />
+              <span>Linki Yenile</span>
+            </button>
+          )}
+
+          {refreshOpen && (job.status === 'paused' || job.status === 'error') && (
+            <div
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 6,
+                padding: 8,
+                borderRadius: 8,
+                background: 'var(--panel-3)',
+                border: '1px solid var(--accent-solid)',
+              }}
+            >
+              <input
+                type="text"
+                value={refreshUrlInput}
+                onChange={e => setRefreshUrlInput(e.target.value)}
+                placeholder="Yeni indirme bağlantısını yapıştırın..."
+                style={{
+                  width: '100%',
+                  padding: '5px 8px',
+                  borderRadius: 6,
+                  border: '1px solid var(--border)',
+                  background: 'var(--panel-2)',
+                  color: 'var(--text)',
+                  fontSize: 11,
+                }}
+              />
+              <div style={{ display: 'flex', gap: 6 }}>
+                <button
+                  type="button"
+                  disabled={refreshingUrl || !refreshUrlInput.trim()}
+                  onClick={async () => {
+                    setRefreshingUrl(true);
+                    try {
+                      const res = await window.api?.refreshDownloadUrl?.({
+                        id: job.id,
+                        newUrl: refreshUrlInput.trim(),
+                        opts: job.opts,
+                      });
+                      if (res?.error) {
+                        toast.error(res.error);
+                      } else {
+                        toast.success('Bağlantı yenilendi, kaldığı yerden devam ediliyor');
+                        setRefreshOpen(false);
+                      }
+                    } catch (e: any) {
+                      toast.error(String(e?.message || e));
+                    } finally {
+                      setRefreshingUrl(false);
+                    }
+                  }}
+                  style={{
+                    flex: 1,
+                    padding: '5px 8px',
+                    borderRadius: 6,
+                    border: 0,
+                    background: 'var(--accent-solid)',
+                    color: '#fff',
+                    fontSize: 11,
+                    fontWeight: 700,
+                  }}
+                >
+                  {refreshingUrl ? 'Yenileniyor...' : 'Yenile & Devam Et'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRefreshOpen(false)}
+                  style={{
+                    padding: '5px 8px',
+                    borderRadius: 6,
+                    border: '1px solid var(--border)',
+                    background: 'transparent',
+                    color: 'var(--muted)',
+                    fontSize: 11,
+                  }}
+                >
+                  İptal
+                </button>
+              </div>
+            </div>
           )}
 
           {job.status === 'paused' && onResume && (

@@ -775,6 +775,32 @@ export default function App() {
 
             <button
               type="button"
+              onClick={async () => {
+                try {
+                  const res = await window.api?.toggleMiniMode?.();
+                  toast.info(
+                    res?.visible ? 'Mini İlerleme Penceresi açıldı' : 'Mini Mod kapatıldı'
+                  );
+                } catch {}
+              }}
+              title="Mini İlerleme Penceresi (Her Zaman Üstte)"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                padding: '7px 8px',
+                borderRadius: 8,
+                border: '1px solid var(--border)',
+                background: 'var(--panel-2)',
+                color: 'var(--text)',
+                flexShrink: 0,
+              }}
+            >
+              <Zap size={13} />
+            </button>
+
+            <button
+              type="button"
               onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
               title={theme === 'dark' ? t('themeLight') : t('themeDark')}
               style={{

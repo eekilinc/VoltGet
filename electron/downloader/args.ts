@@ -10,6 +10,15 @@ export interface YtDlpArgsInput {
   password?: string;
   cookiesFromBrowser?: string;
   fragments?: number;
+  clipStart?: string;
+  clipEnd?: string;
+  subtitleLang?: string;
+  embedSubtitles?: boolean;
+  subtitleOnly?: boolean;
+  embedThumbnail?: boolean;
+  customUserAgent?: string;
+  customHeaders?: Record<string, string>;
+  proxyUrl?: string;
 }
 
 export function extractHdFilmEmbedId(
@@ -48,6 +57,15 @@ export function buildYtDlpArgs(input: YtDlpArgsInput): {
     password,
     cookiesFromBrowser,
     fragments,
+    clipStart,
+    clipEnd,
+    subtitleLang,
+    embedSubtitles,
+    subtitleOnly,
+    embedThumbnail,
+    customUserAgent,
+    customHeaders,
+    proxyUrl,
   } = input;
   const isHls = isHlsUrl(finalUrl);
   const isVideoPlatform = isVideoPlatformUrl(finalUrl, pageUrl);
@@ -67,6 +85,48 @@ export function buildYtDlpArgs(input: YtDlpArgsInput): {
   if (password) args.push('--password', password);
   if (cookiesFromBrowser && cookiesFromBrowser !== 'none') {
     args.push('--cookies-from-browser', cookiesFromBrowser);
+  }
+  if (proxyUrl && proxyUrl.trim()) {
+    args.push('--proxy', proxyUrl.trim());
+  }
+
+  // Zaman aralığı / kesit indirme (örn. *00:30-02:15 veya *01:00-inf)
+  const cleanStart = (clipStart || '').trim();
+  const cleanEnd = (clipEnd || '').trim();
+  if (cleanStart || cleanEnd) {
+    const startVal = cleanStart || '0:00';
+    const endVal = cleanEnd || 'inf';
+    args.push('--download-sections', `*${startVal}-${endVal}`, '--force-keyframes-at-cuts');
+  }
+
+  // Altyazı indirme / gömme / sadece altyazı
+  if (subtitleLang && subtitleLang.trim() && subtitleLang !== 'none') {
+    args.push(
+      '--write-subs',
+      '--write-auto-subs',
+      '--sub-langs',
+      subtitleLang.trim(),
+      '--sub-format',
+      'srt/vtt/best'
+    );
+    if (subtitleOnly) {
+      args.push('--skip-download');
+    } else if (embedSubtitles) {
+      args.push('--embed-subs');
+    }
+  } else if (subtitleOnly) {
+    args.push(
+      '--write-subs',
+      '--write-auto-subs',
+      '--sub-format',
+      'srt/vtt/best',
+      '--skip-download'
+    );
+  }
+
+  // Kapak resmi (thumbnail) gömme
+  if (embedThumbnail && !subtitleOnly) {
+    args.push('--embed-thumbnail', '--convert-thumbnails', 'jpg');
   }
 
   if (isHls) {
@@ -101,12 +161,21 @@ export function buildYtDlpArgs(input: YtDlpArgsInput): {
     }
   }
 
-  if (!isYouTube) {
+  if (customUserAgent && customUserAgent.trim()) {
+    args.push('--add-header', `User-Agent:${customUserAgent.trim()}`);
+  } else if (!isYouTube) {
     args.push(
       '--add-header',
       'User-Agent:Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
     );
-    if (cookie) args.push('--add-header', `Cookie:${cookie}`);
+  }
+  if (!isYouTube && cookie) {
+    args.push('--add-header', `Cookie:${cookie}`);
+  }
+  if (customHeaders) {
+    for (const [k, v] of Object.entries(customHeaders)) {
+      args.push('--add-header', `${k}:${v}`);
+    }
   }
   return { args, isHls, embedId };
 }

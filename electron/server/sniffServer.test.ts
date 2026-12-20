@@ -153,4 +153,73 @@ describe('authenticated extension bridge', () => {
     expect(await f.post(body, { Authorization: 'Bearer ' + token, Origin: mozOrigin })).toBe(200);
     expect(f.handle).toHaveBeenCalledTimes(1);
   });
+  it('handles authenticated /video-lookup and /quick-download endpoints', async () => {
+    const handleVideoLookup = vi.fn(async (d: any) => ({
+      ok: true,
+      url: d.url,
+      bestLabel: '1080p',
+      video: [{ id: '137', label: '1080p', ext: 'mp4' }],
+      audio: [],
+      subtitles: [],
+    }));
+    const handleQuickDownload = vi.fn(async () => ({ id: 'job-1', started: true }));
+    const controller = createSniffServer({
+      getMainWindow: () => null,
+      handleIncomingSniff: vi.fn(async () => {}),
+      handleVideoLookup,
+      handleQuickDownload,
+      getToken: () => token,
+      port: 0,
+    });
+    controller.startSniffServer();
+    const server = controller.getServer()!;
+    cleanup.push(() => {
+      controller.getWss()?.close();
+      server.closeAllConnections();
+      server.close();
+    });
+    await once(server, 'listening');
+    const port = (server.address() as import('net').AddressInfo).port;
+    const call = (reqPath: string, body: unknown) =>
+      new Promise<{ status: number; json: any }>(resolve => {
+        const req = http.request(
+          {
+            hostname: '127.0.0.1',
+            port,
+            path: reqPath,
+            method: 'POST',
+            headers: {
+              Authorization: 'Bearer ' + token,
+              Origin: origin,
+              'Content-Type': 'application/json',
+            },
+          },
+          res => {
+            const chunks: Buffer[] = [];
+            res.on('data', c => chunks.push(c));
+            res.on('end', () =>
+              resolve({
+                status: res.statusCode!,
+                json: JSON.parse(Buffer.concat(chunks).toString()),
+              })
+            );
+          }
+        );
+        req.end(JSON.stringify(body));
+      });
+
+    const lookupRes = await call('/video-lookup', { url: 'https://www.youtube.com/watch?v=abc' });
+    expect(lookupRes.status).toBe(200);
+    expect(lookupRes.json.bestLabel).toBe('1080p');
+    expect(handleVideoLookup).toHaveBeenCalledTimes(1);
+
+    const quickRes = await call('/quick-download', {
+      url: 'https://www.youtube.com/watch?v=abc',
+      formatId: '137',
+      container: 'mkv',
+    });
+    expect(quickRes.status).toBe(200);
+    expect(quickRes.json.id).toBe('job-1');
+    expect(handleQuickDownload).toHaveBeenCalledTimes(1);
+  });
 });

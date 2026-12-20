@@ -25,6 +25,8 @@ export interface SniffHandlerDeps {
   getDownloadDialogWindow: () => BrowserWindow | null;
   setLastDownloadDialogData: (data: any) => void;
   analyzeUrl: (url: string) => Promise<any>;
+  isFullscreenDndActive?: () => Promise<boolean> | boolean;
+  onSilentEnqueue?: (data: any) => Promise<void> | void;
 }
 
 export function createSniffHandler(deps: SniffHandlerDeps) {
@@ -88,13 +90,20 @@ export function createSniffHandler(deps: SniffHandlerDeps) {
     if (data.userInitiated || data.isGenericDownload) {
       let resolvedUrl = data.url;
       const isVideoPortal =
-        /youtube\.com|youtu\.be|tiktok\.com|instagram\.com|twitter\.com|x\.com|facebook\.com|dailymotion\.com|vimeo\.com/i.test(
+        /youtube\.com|youtu\.be|tiktok\.com|instagram\.com|twitter\.com|x\.com|facebook\.com|dailymotion\.com|vimeo\.com|reddit\.com|linkedin\.com/i.test(
           data.pageUrl || ''
         ) || /youtube\.com|youtu\.be|googlevideo\.com/i.test(resolvedUrl || '');
+      // Eğer eklenti zaten videonun kendi tekil URL'sini (explicitVideoUrl / watch?v= / status/ / reel/) çözdüyse onu koru!
+      const alreadyResolvedVideo =
+        Boolean(data.resolvedVideoUrl) ||
+        /youtube\.com\/(?:watch\?v=|shorts\/|live\/)|youtu\.be\/[a-zA-Z0-9_-]+|(?:x|twitter)\.com\/[^/]+\/status\/\d+|instagram\.com\/(?:p|reel|tv)\/|tiktok\.com\/.*\/video\/\d+|reddit\.com\/r\/[^/]+\/comments\//i.test(
+          resolvedUrl || ''
+        );
       if (
         isVideoPortal &&
+        !alreadyResolvedVideo &&
         data.pageUrl &&
-        /youtube\.com|youtu\.be|tiktok\.com|instagram\.com|twitter\.com|x\.com|facebook\.com|dailymotion\.com|vimeo\.com/i.test(
+        /youtube\.com|youtu\.be|tiktok\.com|instagram\.com|twitter\.com|x\.com|facebook\.com|dailymotion\.com|vimeo\.com|reddit\.com|linkedin\.com/i.test(
           data.pageUrl
         )
       ) {
@@ -117,6 +126,20 @@ export function createSniffHandler(deps: SniffHandlerDeps) {
       if (shouldIgnoreSniffUrl(resolvedUrl, data.filename)) {
         log.info('[VoltGet] Ignored web script in sniff handler:', { resolvedUrl });
         return;
+      }
+
+      // Tam Ekran Rahatsız Etme (DND): otomatik yakalanan indirmelerde pencere fırlatma, sessizce kuyruğa al
+      if (!data.userInitiated && deps.isFullscreenDndActive) {
+        try {
+          const dnd = await deps.isFullscreenDndActive();
+          if (dnd && deps.onSilentEnqueue) {
+            log.info('[VoltGet] Fullscreen DND active; silently enqueueing download', {
+              resolvedUrl,
+            });
+            await deps.onSilentEnqueue({ ...data, url: resolvedUrl });
+            return;
+          }
+        } catch {}
       }
 
       const isGen = isGenericSniffDownload(resolvedUrl, data.filename, {

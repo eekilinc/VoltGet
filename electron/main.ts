@@ -10,6 +10,8 @@ import {
   tryHlsEarlyReturn,
 } from './analyze.js';
 import { syncNativeHostToken } from './app/extensionInstaller.js';
+import { isFullscreenAppActive } from './app/fullscreenDnd.js';
+import { createMiniWindowController } from './app/miniWindow.js';
 import { createNotificationHelper } from './app/notifications.js';
 import { createTrayController } from './app/tray.js';
 import { createDialogWindowFactory, createMainWindowFactory } from './app/windows.js';
@@ -34,6 +36,7 @@ import { registerFileIpc } from './ipc/files.js';
 import { registerMiscIpc } from './ipc/misc.js';
 import { registerQueueIpc } from './ipc/queue.js';
 import { registerToolsIpc } from './ipc/tools.js';
+import { registerZipIpc } from './ipc/zip.js';
 import { createClipboardWatcher } from './lifecycle.js';
 import log from './log/logger.js';
 import {
@@ -46,6 +49,7 @@ import { getExtensionToken } from './security/extensionAuth.js';
 import { redactSecrets } from './security/secrets.js';
 import { createSniffHandler } from './server/sniffHandler.js';
 import { createSniffServer } from './server/sniffServer.js';
+import { createVideoLookupService } from './server/videoLookup.js';
 import { SniffDeduper } from './sniff.js';
 import {
   addDownloadToHistory as addHistoryUtil,
@@ -335,6 +339,16 @@ const createTray = createTrayController({
   setIsQuitting: (v: boolean) => {
     isQuitting = v;
   },
+  onToggleMiniMode: () => {
+    const visible = miniWindow.toggle();
+    appConfig = { ...appConfig, miniModeEnabled: visible };
+    saveConfig(appConfig);
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('config-changed', appConfig);
+    }
+    return visible;
+  },
+  isMiniModeVisible: () => miniWindow.isVisible(),
 });
 
 const createWindow = createMainWindowFactory({
@@ -356,13 +370,107 @@ const notificationHelper = createNotificationHelper({
   createWindow,
 });
 
+const miniWindow = createMiniWindowController({
+  onOpenMain: () => notificationHelper.focusMainWindow({ switchToDownloads: true }),
+  onClosed: () => {
+    appConfig = { ...appConfig, miniModeEnabled: false };
+    saveConfig(appConfig);
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('config-changed', appConfig);
+    }
+  },
+});
+
+const miniProgressMap = new Map<string, { percent: number; speed: string; title: string }>();
+function syncMiniWindowState() {
+  if (!miniWindow.isVisible()) return;
+  const activeCount = activeDownloads.size;
+  if (activeCount === 0) {
+    miniProgressMap.clear();
+    miniWindow.update({ activeCount: 0, percent: 0, speed: '', title: '' });
+    return;
+  }
+  let sumPercent = 0;
+  let lastSpeed = '';
+  let lastTitle = '';
+  for (const id of activeDownloads.keys()) {
+    const p = miniProgressMap.get(id);
+    if (p) {
+      sumPercent += p.percent;
+      if (p.speed) lastSpeed = p.speed;
+      if (p.title) lastTitle = p.title;
+    } else {
+      const o = activeOpts.get(id);
+      if (o?.title) lastTitle = o.title;
+    }
+  }
+  miniWindow.update({
+    activeCount,
+    percent: sumPercent / activeCount,
+    speed: lastSpeed,
+    title: lastTitle || `${activeCount} indirme`,
+  });
+}
+
 function showAppNotification(title: string, body: string, opts?: { jobId?: string }) {
+  if (appConfig.fullscreenDnd) {
+    void isFullscreenAppActive().then(dnd => {
+      if (!dnd) notificationHelper.showNotification(title, body, opts);
+    });
+    return;
+  }
   return notificationHelper.showNotification(title, body, opts);
 }
+
+const videoLookupService = createVideoLookupService({
+  analyzeUrl: (u: string) => analyzeUrl(u),
+});
 
 const sniffController = createSniffServer({
   getToken: getExtensionToken,
   handleIncomingSniff: (data: any) => handleIncomingSniff(data),
+  handleVideoLookup: async (data: any) => {
+    return videoLookupService.lookup(data.url);
+  },
+  handleQuickDownload: async (data: any) => {
+    const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    const opts = {
+      url: data.url,
+      pageUrl: data.pageUrl,
+      title: data.title || undefined,
+      filename: data.filename || undefined,
+      cookie: data.cookie || undefined,
+      formatId: data.formatId,
+      asAudio: data.asAudio,
+      isAudioOnly: data.isAudioOnly,
+      subtitleLang: data.subtitleLang,
+      embedSubtitles: data.embedSubtitles,
+      subtitleOnly: data.subtitleOnly,
+      audioLang: data.audioLang,
+      container: data.container,
+      clipStart: data.clipStart,
+      clipEnd: data.clipEnd,
+      embedThumbnail: data.embedThumbnail,
+      allowPlaylist: data.allowPlaylist,
+      isLive: data.isLive,
+      outDir: getDefaultDownloadDir(),
+    };
+    if (!canStart()) {
+      pendingQueue.push({ id, opts });
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('download-queued', {
+          id,
+          opts,
+          position: pendingQueue.length,
+        });
+      }
+      return { id, queued: true, position: pendingQueue.length };
+    }
+    void doStartDownload(id, opts).catch(e =>
+      log.error('[VoltGet] quick download failed', { error: String(e) })
+    );
+    return { id, started: true };
+  },
   getMainWindow: () => mainWindow,
   onFocusApp: () => notificationHelper.focusMainWindow({ switchToDownloads: true }),
 });
@@ -404,6 +512,32 @@ const sniffHandler = createSniffHandler({
     lastDownloadDialogData = d;
   },
   analyzeUrl,
+  isFullscreenDndActive: async () => {
+    if (!appConfig.fullscreenDnd) return false;
+    return isFullscreenAppActive();
+  },
+  onSilentEnqueue: async (data: any) => {
+    const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    const opts = {
+      url: data.url,
+      pageUrl: data.pageUrl,
+      title: data.title || data.filename,
+      filename: data.filename,
+      cookie: data.cookie,
+      isHttp: !!data.isGenericDownload,
+      outDir: getDefaultDownloadDir(),
+    };
+    if (!canStart()) {
+      pendingQueue.push({ id, opts });
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('download-queued', { id, opts, position: pendingQueue.length });
+      }
+    } else {
+      void doStartDownload(id, opts).catch(e =>
+        log.error('[VoltGet] DND silent download failed', { error: String(e) })
+      );
+    }
+  },
 });
 
 async function handleIncomingSniff(data: any) {
@@ -537,9 +671,24 @@ if (!gotTheLock) {
       quitAndInstallUpdate();
       return true;
     });
+    ipcMain.handle('toggle-mini-mode', async (_e, force?: boolean) => {
+      const visible = miniWindow.toggle(force);
+      appConfig = { ...appConfig, miniModeEnabled: visible };
+      saveConfig(appConfig);
+      syncMiniWindowState();
+      return { visible };
+    });
+    ipcMain.handle('get-mini-mode-state', async () => ({
+      visible: miniWindow.isVisible(),
+    }));
 
     createWindow();
     createTray();
+    if (appConfig.miniModeEnabled) {
+      miniWindow.show();
+      syncMiniWindowState();
+    }
+    setInterval(syncMiniWindowState, 700);
     startClipboardWatcher();
   });
 
@@ -695,6 +844,13 @@ const orchestrator = createDownloadOrchestrator({
   notify: (title: string, body: string, opts?: { jobId?: string }) => {
     showAppNotification(title, body, opts);
   },
+  onProgress: info => {
+    miniProgressMap.set(info.id, {
+      percent: info.percent,
+      speed: info.speed,
+      title: info.title,
+    });
+  },
 });
 
 async function doStartDownload(id: string, opts: any) {
@@ -770,6 +926,13 @@ registerExtensionIpc({
   getNmHostJsPath: () => path.join(__dirname, 'nm_host.js'),
 });
 
+registerZipIpc({
+  getAppConfig: () => appConfig,
+  getDefaultDir: getDefaultDownloadDir,
+  getProxyAgent: () => getProxyAgent(appConfig.proxy as any),
+  addDownloadToHistory,
+});
+
 function getExtensionDir(targetBrowser?: string): string {
   const isFirefox = (targetBrowser || '').toLowerCase().includes('firefox');
   const folderName = isFirefox ? 'extension-firefox' : 'extension';
@@ -830,6 +993,21 @@ function httpDeps() {
     addToHistory: (item: any) => addDownloadToHistory(item),
     ensureDir,
     send: (channel: string, data: any) => {
+      if (channel === 'download-progress' && data?.id) {
+        miniProgressMap.set(data.id, {
+          percent: Number(data.percent || 0),
+          speed: String(data.speed || ''),
+          title: String(data.title || activeOpts.get(data.id)?.title || ''),
+        });
+      } else if (
+        (channel === 'download-done' ||
+          channel === 'download-canceled' ||
+          channel === 'download-error' ||
+          channel === 'download-paused') &&
+        data?.id
+      ) {
+        miniProgressMap.delete(data.id);
+      }
       if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, data);
     },
     notify: (title: string, body: string, jobId?: string) => {

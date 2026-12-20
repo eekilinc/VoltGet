@@ -126,6 +126,20 @@ function DialogApp() {
   const [starting, setStarting] = useState<boolean>(false);
   const startingRef = useRef(false);
   const [speedLimitKB, setSpeedLimitKB] = useState<number>(0);
+  // Paket 2: Gelişmiş video indirme seçenekleri
+  const [showVideoExtras, setShowVideoExtras] = useState<boolean>(false);
+  const [clipStart, setClipStart] = useState<string>('');
+  const [clipEnd, setClipEnd] = useState<string>('');
+  const [subtitleLang, setSubtitleLang] = useState<string>('none');
+  const [embedSubtitles, setEmbedSubtitles] = useState<boolean>(true);
+  const [subtitleOnly, setSubtitleOnly] = useState<boolean>(false);
+  const [audioLang, setAudioLang] = useState<string>('');
+  const [container, setContainer] = useState<'mp4' | 'mkv' | 'webm'>('mp4');
+  const [embedThumbnail, setEmbedThumbnail] = useState<boolean>(false);
+  const [subtitlesList, setSubtitlesList] = useState<
+    Array<{ lang: string; name: string; auto?: boolean }>
+  >([]);
+  const [audioLanguages, setAudioLanguages] = useState<Array<{ lang: string; label: string }>>([]);
 
   // Gelen veriyi işle ve site profiline göre analiz başlat
   const applyData = (d: any) => {
@@ -136,9 +150,19 @@ function DialogApp() {
     setSiteProfile(profile);
 
     const isVideoSite = profile === 'youtube' || profile === 'social';
-    const targetUrl = isVideoSite ? pageUrl : rawUrl;
+    const targetUrl = isVideoSite && !d.resolvedVideoUrl ? pageUrl : rawUrl;
 
     setData({ ...d, url: targetUrl, pageUrl, rawStreamUrl: rawUrl });
+
+    if (d.clipStart) {
+      setClipStart(String(d.clipStart));
+      setShowVideoExtras(true);
+    } else {
+      setClipStart('');
+      setClipEnd('');
+    }
+    setSubtitlesList(Array.isArray(d.subtitles) ? d.subtitles : []);
+    setAudioLanguages(Array.isArray(d.audioLanguages) ? d.audioLanguages : []);
 
     if (d.asAudio || profile === 'audio') {
       setIsAudioMode(true);
@@ -186,11 +210,17 @@ function DialogApp() {
           .then((info: any) => {
             if (info && info.formats) {
               processParsedFormats(info.formats, info.videoFormats);
+              if (Array.isArray(info.subtitles)) setSubtitlesList(info.subtitles);
+              if (Array.isArray(info.audioLanguages)) setAudioLanguages(info.audioLanguages);
               if (info.title && (!cleanTitle || cleanTitle === 'Medya_Indirme')) {
                 setCustomTitle(info.title);
               }
               if (info.thumbnail && !d.thumbnail) {
-                setData((prev: any) => ({ ...prev, thumbnail: info.thumbnail }));
+                setData((prev: any) => ({
+                  ...prev,
+                  thumbnail: info.thumbnail,
+                  isLive: !!info.isLive,
+                }));
               }
             }
           })
@@ -246,7 +276,7 @@ function DialogApp() {
       const rawUrl = data.rawStreamUrl || normalizeToMasterPlaylist(data.url || '');
       const pageUrl = data.pageUrl || rawUrl;
       const isVideoSite = siteProfile === 'youtube' || siteProfile === 'social';
-      const targetUrl = isVideoSite ? pageUrl : rawUrl || pageUrl;
+      const targetUrl = isVideoSite && !data.resolvedVideoUrl ? pageUrl : rawUrl || pageUrl;
       const finalTitle = customTitle.trim() || data.title || data.filename || 'Dosya';
       const cookie = data.cookie || '';
       const formatToUse = isAudioMode ? 'bestaudio/best' : selectedFormat;
@@ -260,6 +290,16 @@ function DialogApp() {
         asAudio: isAudioMode,
         formatId: formatToUse,
         speedLimitKB: speedLimitKB > 0 ? speedLimitKB : undefined,
+        clipStart: clipStart.trim() || undefined,
+        clipEnd: clipEnd.trim() || undefined,
+        subtitleLang: subtitleLang !== 'none' ? subtitleLang : undefined,
+        embedSubtitles: subtitleLang !== 'none' && !subtitleOnly ? embedSubtitles : undefined,
+        subtitleOnly: subtitleOnly || undefined,
+        audioLang: audioLang || undefined,
+        container: !isAudioMode ? container : undefined,
+        embedThumbnail: embedThumbnail || undefined,
+        allowPlaylist: !!data.allowPlaylist || undefined,
+        isLive: !!data.isLive || undefined,
       };
 
       if (action === 'queue') {
@@ -410,6 +450,7 @@ function DialogApp() {
         boxShadow:
           '0 24px 60px rgba(0, 0, 0, 0.95), 0 0 0 1px rgba(255, 255, 255, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.1)',
         height: '100vh',
+        overflowY: 'auto',
         boxSizing: 'border-box',
         display: 'flex',
         flexDirection: 'column',
@@ -1103,6 +1144,215 @@ function DialogApp() {
                   <div style={{ fontSize: 10, opacity: 0.85 }}>
                     Video parçası atılarak doğrudan 320 kbps MP3 ses dosyası indirilecektir.
                   </div>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* GELİŞMİŞ VİDEO SEÇENEKLERİ (Kesit, Altyazı, Ses Dili, Kapsayıcı, Kapak Resmi) */}
+        {(siteProfile === 'youtube' || siteProfile === 'social' || siteProfile === 'hls') && (
+          <div
+            style={{
+              marginTop: 8,
+              background: 'rgba(15, 23, 42, 0.72)',
+              border: '1px solid rgba(255, 255, 255, 0.08)',
+              borderRadius: 10,
+              overflow: 'hidden',
+            }}
+          >
+            <button
+              type="button"
+              onClick={() => setShowVideoExtras(v => !v)}
+              style={{
+                width: '100%',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                padding: '7px 10px',
+                background: 'transparent',
+                border: 0,
+                color: '#93c5fd',
+                fontSize: 11,
+                fontWeight: 700,
+                cursor: 'pointer',
+              }}
+            >
+              <span>✂️ Kesit, Altyazı, Ses Dili & Kapsayıcı Seçenekleri</span>
+              <span>{showVideoExtras ? '▲' : '▼'}</span>
+            </button>
+            {showVideoExtras && (
+              <div
+                style={{
+                  padding: '8px 10px 10px',
+                  borderTop: '1px solid rgba(255,255,255,0.06)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 8,
+                  fontSize: 11,
+                }}
+              >
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 6 }}>
+                  <div>
+                    <div style={{ fontSize: 10, color: '#94a3b8', marginBottom: 3 }}>Başlangıç</div>
+                    <input
+                      type="text"
+                      placeholder="00:30"
+                      value={clipStart}
+                      onChange={e => setClipStart(e.target.value)}
+                      style={{
+                        width: '100%',
+                        padding: '5px 7px',
+                        borderRadius: 6,
+                        background: 'rgba(2,6,23,0.8)',
+                        border: '1px solid rgba(255,255,255,0.12)',
+                        color: '#f8fafc',
+                        fontSize: 11,
+                      }}
+                    />
+                  </div>
+                  <div>
+                    <div style={{ fontSize: 10, color: '#94a3b8', marginBottom: 3 }}>Bitiş</div>
+                    <input
+                      type="text"
+                      placeholder="02:15"
+                      value={clipEnd}
+                      onChange={e => setClipEnd(e.target.value)}
+                      style={{
+                        width: '100%',
+                        padding: '5px 7px',
+                        borderRadius: 6,
+                        background: 'rgba(2,6,23,0.8)',
+                        border: '1px solid rgba(255,255,255,0.12)',
+                        color: '#f8fafc',
+                        fontSize: 11,
+                      }}
+                    />
+                  </div>
+                  <div>
+                    <div style={{ fontSize: 10, color: '#94a3b8', marginBottom: 3 }}>Kapsayıcı</div>
+                    <select
+                      value={container}
+                      onChange={e => setContainer(e.target.value as 'mp4' | 'mkv' | 'webm')}
+                      style={{
+                        width: '100%',
+                        padding: '5px 6px',
+                        borderRadius: 6,
+                        background: 'rgba(2,6,23,0.9)',
+                        border: '1px solid rgba(255,255,255,0.12)',
+                        color: '#f8fafc',
+                        fontSize: 11,
+                      }}
+                    >
+                      <option value="mp4">MP4</option>
+                      <option value="mkv">MKV</option>
+                      <option value="webm">WEBM</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+                  <div>
+                    <div style={{ fontSize: 10, color: '#94a3b8', marginBottom: 3 }}>Altyazı</div>
+                    <select
+                      value={subtitleLang}
+                      onChange={e => setSubtitleLang(e.target.value)}
+                      style={{
+                        width: '100%',
+                        padding: '5px 6px',
+                        borderRadius: 6,
+                        background: 'rgba(2,6,23,0.9)',
+                        border: '1px solid rgba(255,255,255,0.12)',
+                        color: '#f8fafc',
+                        fontSize: 11,
+                      }}
+                    >
+                      <option value="none">Altyazı yok</option>
+                      <option value="tr,en">Türkçe + İngilizce</option>
+                      <option value="all">Tüm mevcut diller</option>
+                      {subtitlesList.map(s => (
+                        <option key={s.lang} value={s.lang}>
+                          {s.name} ({s.lang}){s.auto ? ' [Oto]' : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <div style={{ fontSize: 10, color: '#94a3b8', marginBottom: 3 }}>Ses Dili</div>
+                    <select
+                      value={audioLang}
+                      onChange={e => setAudioLang(e.target.value)}
+                      style={{
+                        width: '100%',
+                        padding: '5px 6px',
+                        borderRadius: 6,
+                        background: 'rgba(2,6,23,0.9)',
+                        border: '1px solid rgba(255,255,255,0.12)',
+                        color: '#f8fafc',
+                        fontSize: 11,
+                      }}
+                    >
+                      <option value="">Varsayılan ses</option>
+                      {audioLanguages.map(a => (
+                        <option key={a.lang} value={a.lang}>
+                          {a.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', color: '#cbd5e1' }}>
+                  <label
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 5,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={embedThumbnail}
+                      onChange={e => setEmbedThumbnail(e.target.checked)}
+                    />
+                    <span>Kapak resmi göm</span>
+                  </label>
+                  {subtitleLang !== 'none' && (
+                    <>
+                      <label
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 5,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={embedSubtitles}
+                          disabled={subtitleOnly}
+                          onChange={e => setEmbedSubtitles(e.target.checked)}
+                        />
+                        <span>Altyazıyı videoya göm</span>
+                      </label>
+                      <label
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 5,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={subtitleOnly}
+                          onChange={e => setSubtitleOnly(e.target.checked)}
+                        />
+                        <span>Sadece altyazı indir</span>
+                      </label>
+                    </>
+                  )}
                 </div>
               </div>
             )}

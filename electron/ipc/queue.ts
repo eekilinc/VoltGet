@@ -137,6 +137,89 @@ export function registerQueueIpc(deps: QueueIpcDeps) {
     return false;
   });
 
+  // Paket 2: Canlı yayını / video kaydını nazikçe durdur ve o ana kadar kaydedilen dosyayı koru
+  ipcMain.handle('stop-and-keep-download', async (_e, id: string) => {
+    const p = deps.activeDownloads.get(id);
+    if (p && typeof p.stopAndKeep === 'function') {
+      await p.stopAndKeep();
+      return { success: true };
+    }
+    return { success: false, error: 'Bu indirme için durdur-ve-kaydet desteklenmiyor' };
+  });
+
+  // Paket 3: Süresi dolan linki yenile ve kaldığı byte'tan devam et
+  ipcMain.handle(
+    'refresh-download-url',
+    async (_e, payload: { id: string; newUrl: string; cookie?: string; opts?: any }) => {
+      const { id, newUrl, cookie } = payload || {};
+      if (!id || !newUrl) return { error: 'Geçersiz parametre' };
+      try {
+        const parsed = new URL(newUrl.trim());
+        if (!['http:', 'https:'].includes(parsed.protocol)) {
+          return { error: 'Yalnızca HTTP/HTTPS bağlantıları desteklenir' };
+        }
+      } catch {
+        return { error: 'Geçersiz URL formatı' };
+      }
+      const existing = deps.pausedDownloads.get(id) || deps.activeOpts.get(id) || payload.opts;
+      if (!existing) return { error: 'İndirme kaydı bulunamadı' };
+
+      // Eğer aktifse önce duraklat
+      const activeProc = deps.activeDownloads.get(id);
+      if (activeProc) {
+        deps.pausingIds.add(id);
+        try {
+          deps.cancelScheduledRetry?.(id);
+        } catch {}
+        try {
+          if (typeof activeProc.pause === 'function') await activeProc.pause();
+          else await activeProc.kill();
+        } catch {}
+        deps.activeDownloads.delete(id);
+        deps.activeOpts.delete(id);
+      }
+
+      deps.pausedDownloads.delete(id);
+      const updatedOpts = {
+        ...existing,
+        url: newUrl.trim(),
+        ...(cookie ? { cookie } : {}),
+        urlRefreshed: true,
+      };
+      if (updatedOpts.isHttp && updatedOpts.outDir && updatedOpts.outPath && updatedOpts.filename) {
+        if (!deps.canStart()) {
+          deps.pendingQueue.push({ id, opts: updatedOpts });
+          deps.send('download-queued', { id, opts: updatedOpts });
+          return { id, queued: true };
+        }
+        deps.send('download-started', {
+          id,
+          opts: { ...updatedOpts, title: updatedOpts.filename },
+          outDir: updatedOpts.outDir,
+        });
+        deps.runMultiPart(
+          id,
+          updatedOpts,
+          updatedOpts.outDir,
+          updatedOpts.outPath,
+          updatedOpts.filename
+        );
+        return { id, outPath: updatedOpts.outPath };
+      }
+
+      if (!deps.canStart()) {
+        deps.pendingQueue.push({ id, opts: updatedOpts });
+        deps.send('download-queued', { id, opts: updatedOpts });
+        return { id, queued: true };
+      }
+      void Promise.resolve(deps.doStartDownload(id, updatedOpts)).catch(() => {});
+      return {
+        id,
+        outDir: deps.getSiteFolder(updatedOpts.outDir || deps.getDefaultDir(), updatedOpts.url),
+      };
+    }
+  );
+
   ipcMain.handle('retry-download', async (_e, opts: any) => {
     const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
     if (!deps.canStart()) {

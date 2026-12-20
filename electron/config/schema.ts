@@ -107,6 +107,21 @@ export const AppConfigSchema = z.object({
     .default([]),
   // 13. Otomatik güncelleme
   appAutoUpdate: z.boolean().default(true),
+  // 14. Paket 3: Site Kuralları (*.domain.com), Tam Ekran DND & Mini Mod
+  siteRules: z
+    .array(
+      z.object({
+        id: z.string(),
+        pattern: z.string(),
+        userAgent: z.string().default(''),
+        customHeaders: z.string().default(''),
+        maxConnections: z.number().int().min(0).max(16).default(0),
+        proxyUrl: z.string().default(''),
+      })
+    )
+    .default([]),
+  fullscreenDnd: z.boolean().default(true),
+  miniModeEnabled: z.boolean().default(false),
 });
 
 export type AppConfig = z.infer<typeof AppConfigSchema>;

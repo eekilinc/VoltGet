@@ -37,6 +37,12 @@ export default function SettingsPanel() {
   const [sitePass, setSitePass] = useState('');
   const [catName, setCatName] = useState('');
   const [catExts, setCatExts] = useState('');
+  // Paket 3: Site Kuralları (*.domain.com)
+  const [rulePattern, setRulePattern] = useState('');
+  const [ruleUserAgent, setRuleUserAgent] = useState('');
+  const [ruleHeaders, setRuleHeaders] = useState('');
+  const [ruleMaxConn, setRuleMaxConn] = useState(0);
+  const [ruleProxy, setRuleProxy] = useState('');
 
   useEffect(() => {
     window.api?.getDefaultDir().then(setOutDir);
@@ -166,6 +172,32 @@ export default function SettingsPanel() {
     await saveCfg({
       customCategories: (cfg.customCategories || []).filter((_: any, i: number) => i !== idx),
     });
+  }
+
+  async function addSiteRule() {
+    const pattern = rulePattern.trim().toLowerCase();
+    if (!pattern) {
+      toast.warning('Alan adı deseni girin (ör: *.example.com)');
+      return;
+    }
+    const entry = {
+      id: Date.now().toString(36),
+      pattern,
+      userAgent: ruleUserAgent.trim(),
+      customHeaders: ruleHeaders.trim(),
+      maxConnections: Math.max(0, Math.min(16, Number(ruleMaxConn) || 0)),
+      proxyUrl: ruleProxy.trim(),
+    };
+    await saveCfg({ siteRules: [...(cfg.siteRules || []), entry] });
+    setRulePattern('');
+    setRuleUserAgent('');
+    setRuleHeaders('');
+    setRuleMaxConn(0);
+    setRuleProxy('');
+  }
+
+  async function removeSiteRule(id: string) {
+    await saveCfg({ siteRules: (cfg.siteRules || []).filter((r: any) => r.id !== id) });
   }
 
   const inputStyle = {
@@ -1529,6 +1561,169 @@ export default function SettingsPanel() {
                 }}
               />
             </label>
+          )}
+        </div>
+      </div>
+
+      {/* Paket 3: Tam Ekran Rahatsız Etme (DND), Mini Mod & Site Kuralları */}
+      <div className="card-premium" style={{ borderRadius: 18, padding: 18 }}>
+        <div style={{ fontWeight: 800, fontSize: 13 }}>
+          🛡️ Tam Ekran Rahatsız Etme (DND) & Mini Mod
+        </div>
+        <div
+          style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 10, fontSize: 12 }}
+        >
+          <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={cfg.fullscreenDnd !== false}
+              onChange={e => saveCfg({ fullscreenDnd: e.target.checked })}
+            />
+            <span>
+              <strong>Tam ekran rahatsız etme modu:</strong> Oyun oynarken veya tam ekran film
+              izlerken indirme pencerelerini ve bildirimleri bastır (sessizce kuyruğa al).
+            </span>
+          </label>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={!!cfg.miniModeEnabled}
+              onChange={async e => {
+                const res = await window.api?.toggleMiniMode?.(e.target.checked);
+                setCfg((prev: any) => ({ ...prev, miniModeEnabled: !!res?.visible }));
+              }}
+            />
+            <span>
+              <strong>Mini İlerleme Penceresi (Her Zaman Üstte):</strong> Aktif indirmeleri ve hızı
+              köşede kompakt bir pencerede göster.
+            </span>
+          </label>
+        </div>
+      </div>
+
+      <div className="card-premium" style={{ borderRadius: 18, padding: 18 }}>
+        <div style={{ fontWeight: 800, fontSize: 13 }}>
+          🌐 Site Kuralları (Alan Adı Bazlı Gelişmiş Ayarlar)
+        </div>
+        <div className="text-muted" style={{ fontSize: 11, marginTop: 4 }}>
+          Belirli siteler (ör. <code>*.example.com</code>) için özel User-Agent, HTTP başlığı,
+          bağlantı sayısı veya proxy tanımlayın.
+        </div>
+        <div
+          style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 8, fontSize: 12 }}
+        >
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+            <input
+              type="text"
+              placeholder="Alan adı deseni (ör: *.cdn.example.com)"
+              value={rulePattern}
+              onChange={e => setRulePattern(e.target.value)}
+              style={inputStyle}
+            />
+            <input
+              type="text"
+              placeholder="Özel User-Agent (isteğe bağlı)"
+              value={ruleUserAgent}
+              onChange={e => setRuleUserAgent(e.target.value)}
+              style={inputStyle}
+            />
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 150px', gap: 8 }}>
+            <input
+              type="text"
+              placeholder="Proxy URL (ör: http://127.0.0.1:8080 - isteğe bağlı)"
+              value={ruleProxy}
+              onChange={e => setRuleProxy(e.target.value)}
+              style={inputStyle}
+            />
+            <select
+              value={ruleMaxConn}
+              onChange={e => setRuleMaxConn(parseInt(e.target.value) || 0)}
+              style={inputStyle}
+            >
+              <option value={0}>Bağlantı: Varsayılan</option>
+              <option value={1}>1 bağlantı</option>
+              <option value={2}>2 bağlantı</option>
+              <option value={4}>4 bağlantı</option>
+              <option value={8}>8 bağlantı</option>
+              <option value={16}>16 bağlantı</option>
+            </select>
+          </div>
+          <textarea
+            rows={2}
+            placeholder={
+              'Özel HTTP Başlıkları (her satıra bir başlık, ör:\nReferer: https://example.com/\nX-Token: abc)'
+            }
+            value={ruleHeaders}
+            onChange={e => setRuleHeaders(e.target.value)}
+            style={{ ...inputStyle, fontFamily: 'monospace' }}
+          />
+          <button
+            type="button"
+            onClick={addSiteRule}
+            className="brand-gradient"
+            style={{
+              alignSelf: 'flex-start',
+              color: '#fff',
+              border: 0,
+              padding: '7px 14px',
+              borderRadius: 10,
+              fontSize: 12,
+              fontWeight: 700,
+            }}
+          >
+            + Kural Ekle
+          </button>
+
+          {(cfg.siteRules || []).length > 0 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 4 }}>
+              {(cfg.siteRules || []).map((rule: any) => (
+                <div
+                  key={rule.id}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8,
+                    padding: '8px 10px',
+                    borderRadius: 10,
+                    background: 'var(--panel-2)',
+                    border: '1px solid var(--border)',
+                  }}
+                >
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontWeight: 700, color: 'var(--text-bright)' }}>
+                      {rule.pattern}
+                    </div>
+                    <div className="text-muted" style={{ fontSize: 11 }}>
+                      {[
+                        rule.maxConnections > 0 ? `${rule.maxConnections} bağlantı` : '',
+                        rule.userAgent ? 'Özel UA' : '',
+                        rule.customHeaders ? 'Özel başlıklar' : '',
+                        rule.proxyUrl ? `Proxy: ${rule.proxyUrl}` : '',
+                      ]
+                        .filter(Boolean)
+                        .join(' • ') || 'Varsayılan kurallar'}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => removeSiteRule(rule.id)}
+                    style={{
+                      background: 'var(--badge-danger-bg)',
+                      color: 'var(--badge-danger-text)',
+                      border: '1px solid var(--badge-danger-border)',
+                      borderRadius: 8,
+                      padding: '4px 10px',
+                      fontSize: 11,
+                      fontWeight: 700,
+                    }}
+                  >
+                    Sil
+                  </button>
+                </div>
+              ))}
+            </div>
           )}
         </div>
       </div>

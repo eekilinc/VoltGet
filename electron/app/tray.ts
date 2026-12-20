@@ -12,6 +12,8 @@ export function createTrayController(deps: {
   saveConfig: (c: any) => void;
   getIsQuitting: () => boolean;
   setIsQuitting: (v: boolean) => void;
+  onToggleMiniMode?: () => boolean;
+  isMiniModeVisible?: () => boolean;
 }) {
   return function createTray() {
     if (deps.getTray()) return;
@@ -51,6 +53,19 @@ export function createTrayController(deps: {
               }
             },
           },
+          ...(deps.onToggleMiniMode
+            ? [
+                {
+                  label: '🪟 Mini İlerleme Penceresi',
+                  type: 'checkbox' as const,
+                  checked: Boolean(deps.isMiniModeVisible?.()),
+                  click: () => {
+                    deps.onToggleMiniMode?.();
+                    updateTrayMenu();
+                  },
+                },
+              ]
+            : []),
           { type: 'separator' },
           {
             label: getTrayMenuLabels({ clipboardWatcher: deps.getConfig().clipboardWatcher })

@@ -19,6 +19,7 @@ export interface HttpDownloadController {
   pause: () => void | Promise<void>;
   kill: () => void | Promise<void>;
   resume: () => Promise<void>;
+  stopAndKeep?: () => void | Promise<void>;
 }
 
 export interface HttpDownloadOptions {
@@ -33,6 +34,10 @@ export interface HttpDownloadOptions {
   outDir?: string;
   outPath?: string;
   isHttp?: boolean;
+  urlRefreshed?: boolean;
+  customUserAgent?: string;
+  customHeaders?: Record<string, string>;
+  maxConnections?: number;
 }
 
 export interface HttpDownloadDeps {
@@ -183,8 +188,9 @@ async function runDownload(
   deps.activeOpts.set(id, { ...opts, isHttp: true, outDir, outPath, filename });
   deps.updatePowerSaveBlocker();
   const headers: http.OutgoingHttpHeaders = {
-    'User-Agent': UA,
+    'User-Agent': opts.customUserAgent?.trim() || UA,
     'Accept-Encoding': 'identity',
+    ...(opts.customHeaders || {}),
     ...(opts.cookie ? { Cookie: opts.cookie } : {}),
   };
   let transferred = 0;
@@ -267,11 +273,15 @@ async function runDownload(
           Number.isSafeInteger(size) &&
           size > 1
         ) {
+          const desiredParts =
+            opts.maxConnections && opts.maxConnections > 0
+              ? opts.maxConnections
+              : deps.getPartsCount?.() ?? 8;
           meta = {
             url: opts.url,
             size,
             validator: validatorOf(head),
-            parts: Math.min(size, Math.min(16, Math.max(1, deps.getPartsCount?.() ?? 8))),
+            parts: Math.min(size, Math.min(16, Math.max(1, desiredParts))),
           };
         }
         head.destroy();
@@ -284,7 +294,16 @@ async function runDownload(
     if (meta) {
       const manifest = path.join(tempDir, 'metadata.json');
       const old = await readMetadata(manifest);
-      if (!meta.validator || JSON.stringify(old) !== JSON.stringify(meta)) {
+      const canReuseRefreshed =
+        Boolean(opts.urlRefreshed) && Boolean(old) && old!.size === meta.size && old!.parts > 0;
+      if (canReuseRefreshed && old) {
+        // Süresi dolan link yenilendi: aynı dosya boyutu doğrulandı, mevcut parça sayısını koruyup devam et!
+        meta.parts = old.parts;
+        deps.send('download-log', {
+          id,
+          text: `🔗 Link yenilendi (boyut doğrulandı: ${(meta.size / 1024 / 1024).toFixed(1)} MB) — kaldığı yerden devam ediliyor...`,
+        });
+      } else if (!meta.validator || JSON.stringify(old) !== JSON.stringify(meta)) {
         await fs.promises.rm(tempDir, { recursive: true, force: true });
         await fs.promises.mkdir(tempDir, { recursive: true });
       }
@@ -389,7 +408,10 @@ async function runDownload(
       const manifest = temporary + '.json';
       const old = await readMetadata(manifest);
       let offset = 0;
-      if (old?.url === opts.url && old.validator) {
+      const canResumeSingle =
+        (old?.url === opts.url && !!old.validator) ||
+        (Boolean(opts.urlRefreshed) && !!old && old.size > 0);
+      if (canResumeSingle) {
         try {
           offset = (await fs.promises.stat(temporary)).size;
         } catch {}
@@ -399,7 +421,12 @@ async function runDownload(
         'GET',
         {
           ...headers,
-          ...(offset && old ? { Range: `bytes=${offset}-`, 'If-Range': old.validator } : {}),
+          ...(offset && old
+            ? {
+                Range: `bytes=${offset}-`,
+                ...(old.url === opts.url && old.validator ? { 'If-Range': old.validator } : {}),
+              }
+            : {}),
         },
         deps,
         abort.signal

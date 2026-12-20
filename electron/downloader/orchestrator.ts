@@ -15,6 +15,7 @@ import type { SniffDeduper } from '../sniff.js';
 import { shouldIgnoreSniffUrl } from '../sniff.js';
 import { sanitizeFilename } from '../utils/files.js';
 import { isPlayerOrEmbedUrl, isStreamUrl, normalizeToMasterPlaylist } from '../utils/playlist.js';
+import { matchSiteRule, parseCustomHeaders } from '../utils/siteRules.js';
 import { redactSecrets } from '../security/secrets.js';
 import { killProcessTree } from '../utils/process.js';
 import { maybeVirusScan } from '../virusscan.js';
@@ -58,9 +59,12 @@ export interface OrchestratorDeps {
   isFfmpegOk: () => boolean;
   isTemporaryOrPartialFile: (name: string) => boolean;
   notify?: (title: string, body: string, opts?: { jobId?: string }) => void;
+  onProgress?: (info: { id: string; percent: number; speed: string; title: string }) => void;
 }
 
 export function createDownloadOrchestrator(deps: OrchestratorDeps) {
+  const stoppingToKeepIds = new Set<string>();
+
   async function doStartDownload(id: string, opts: any): Promise<void> {
     const appConfig = deps.getAppConfig();
     const mainWindow = deps.getMainWindow();
@@ -123,6 +127,11 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
       return;
     }
 
+    const matchedRule = matchSiteRule(finalUrl, appConfig.siteRules);
+    const ruleHeaders = matchedRule?.customHeaders
+      ? parseCustomHeaders(matchedRule.customHeaders)
+      : undefined;
+
     const isGeneric = opts.isHttp || isGenericFileUrl(finalUrl, opts.filename, opts.isHttp);
     if (isGeneric) {
       const filename = sanitizeFilename(
@@ -132,15 +141,23 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
       const outDir = deps.getSiteFolder(baseOut, finalUrl, filename);
       deps.ensureDir(outDir);
       const outPath = path.join(outDir, path.basename(filename));
+      const enrichedOpts = {
+        ...opts,
+        customUserAgent: opts.customUserAgent || matchedRule?.userAgent || undefined,
+        customHeaders:
+          opts.customHeaders ||
+          (ruleHeaders && Object.keys(ruleHeaders).length ? ruleHeaders : undefined),
+        maxConnections: opts.maxConnections || matchedRule?.maxConnections || undefined,
+      };
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('download-started', {
           id,
-          opts: { ...opts, title: filename },
+          opts: { ...enrichedOpts, title: filename },
           outDir,
         });
         mainWindow.webContents.send('switch-to-download-tab');
       }
-      await deps.runMultiPartHttpDownload(id, opts, outDir, outPath, filename);
+      await deps.runMultiPartHttpDownload(id, enrichedOpts, outDir, outPath, filename);
       return;
     }
 
@@ -172,7 +189,19 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
       username: siteLogin?.username || undefined,
       password: siteLogin?.password || undefined,
       cookiesFromBrowser: appConfig.cookiesFromBrowser || 'none',
-      fragments: appConfig.ytDlpFragments || 16,
+      fragments:
+        matchedRule?.maxConnections && matchedRule.maxConnections > 0
+          ? matchedRule.maxConnections
+          : appConfig.ytDlpFragments || 16,
+      clipStart: opts.clipStart,
+      clipEnd: opts.clipEnd,
+      subtitleLang: opts.subtitleLang,
+      embedSubtitles: opts.embedSubtitles,
+      subtitleOnly: opts.subtitleOnly,
+      embedThumbnail: opts.embedThumbnail,
+      customUserAgent: opts.customUserAgent || matchedRule?.userAgent || undefined,
+      customHeaders: ruleHeaders && Object.keys(ruleHeaders).length ? ruleHeaders : undefined,
+      proxyUrl: opts.proxyUrl || matchedRule?.proxyUrl || undefined,
     });
     const args: string[] = built.args;
     const embedId = built.embedId;
@@ -181,6 +210,9 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
       asAudio: opts.asAudio,
       formatId: opts.formatId,
       isAudioOnly: opts.isAudioOnly,
+      audioLang: opts.audioLang,
+      container: opts.container,
+      subtitleOnly: opts.subtitleOnly,
     });
 
     const builtTpl = buildOutputTemplate(
@@ -213,7 +245,11 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
     const tempDir = path.join(outDir, '.voltget_tmp');
     deps.ensureDir(tempDir);
     args.push('-P', `temp:${tempDir}`, '-P', `home:${outDir}`);
-    args.push('-o', tmpl, '--no-playlist', '--newline', '--progress', '--continue');
+    args.push('-o', tmpl);
+    if (!opts.allowPlaylist) {
+      args.push('--no-playlist');
+    }
+    args.push('--newline', '--progress', '--continue');
 
     const ffmpegPath = deps.getFfmpegPath();
     if (ffmpegPath) {
@@ -257,6 +293,33 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
           killProcessTree(proc);
         } catch {}
       },
+      stopAndKeep: () => {
+        stoppingToKeepIds.add(id);
+        try {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('download-log', {
+              id,
+              text: '⏹️ Kayıt durduruluyor ve şu ana kadar indirilen kısım kaydediliyor...',
+            });
+          }
+          // Önce nazik SIGINT dene (yt-dlp/ffmpeg akışı düzgün sonlandırsın), sonra 2.5 sn sonra zorla kapat
+          try {
+            proc.stdin?.write('q\n');
+          } catch {}
+          try {
+            proc.kill('SIGINT');
+          } catch {
+            killProcessTree(proc);
+          }
+          setTimeout(() => {
+            if (!proc.killed && proc.exitCode === null) {
+              try {
+                killProcessTree(proc);
+              } catch {}
+            }
+          }, 2500);
+        } catch {}
+      },
       resume: async () => {},
     });
     deps.activeOpts.set(id, { ...opts, url: finalUrl });
@@ -284,16 +347,20 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
       const prog = parseYtDlpProgressLine(
         text.split('\n').find(l => l.includes('[download]')) || text
       );
-      if (prog && prog.percent > 0 && mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('download-progress', {
-          id,
-          percent: prog.percent,
-          total: prog.total,
-          speed: prog.speed,
-          eta: prog.eta,
-          raw: prog.raw,
-          title: deps.activeOpts.get(id)?.title || opts?.title,
-        });
+      if (prog && prog.percent > 0) {
+        const title = deps.activeOpts.get(id)?.title || opts?.title || '';
+        deps.onProgress?.({ id, percent: prog.percent, speed: prog.speed, title });
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('download-progress', {
+            id,
+            percent: prog.percent,
+            total: prog.total,
+            speed: prog.speed,
+            eta: prog.eta,
+            raw: prog.raw,
+            title,
+          });
+        }
       } else if (
         mainWindow &&
         !mainWindow.isDestroyed() &&
@@ -332,6 +399,73 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
         deps.pausingIds.delete(id);
         deps.activeDownloads.delete(id);
         deps.activeOpts.delete(id);
+        deps.updatePowerSaveBlocker();
+        deps.processPending();
+        return;
+      }
+      if (stoppingToKeepIds.has(id)) {
+        stoppingToKeepIds.delete(id);
+        deps.activeDownloads.delete(id);
+        deps.activeOpts.delete(id);
+        // Kaydedilmiş .part veya geçici dosyayı nihai dosya olarak kurtar
+        const savedPath = downloadedFilePath;
+        const candidates: string[] = [];
+        if (savedPath) {
+          candidates.push(savedPath, savedPath + '.part');
+        }
+        try {
+          if (fs.existsSync(tempDir)) {
+            for (const f of fs.readdirSync(tempDir)) {
+              const full = path.join(tempDir, f);
+              if (fs.statSync(full).isFile() && /\.(mp4|mkv|ts|webm|m4a|mp3|part)$/i.test(f)) {
+                candidates.push(full);
+              }
+            }
+          }
+        } catch {}
+        let chosen = candidates.find(c => c && fs.existsSync(c) && fs.statSync(c).size > 0) || '';
+        if (chosen && chosen.endsWith('.part')) {
+          const cleanName = path.basename(chosen).replace(/\.part$/i, '');
+          const dest = path.join(outDir, cleanName.includes('.') ? cleanName : `${cleanName}.mp4`);
+          try {
+            fs.renameSync(chosen, dest);
+            chosen = dest;
+          } catch {
+            try {
+              fs.copyFileSync(chosen, dest);
+              chosen = dest;
+            } catch {}
+          }
+        } else if (chosen && chosen.startsWith(tempDir)) {
+          const dest = path.join(outDir, path.basename(chosen));
+          try {
+            fs.renameSync(chosen, dest);
+            chosen = dest;
+          } catch {}
+        }
+        if (!chosen) {
+          const newest = findNewestDownload(outDir, 120000, deps.isTemporaryOrPartialFile);
+          if (newest) chosen = newest;
+        }
+        let statSize = 0;
+        if (chosen && fs.existsSync(chosen)) {
+          try {
+            statSize = fs.statSync(chosen).size;
+          } catch {}
+          deps.addDownloadToHistory({
+            id,
+            url: finalUrl,
+            title: opts.title || path.basename(chosen),
+            fileName: path.basename(chosen),
+            filePath: chosen,
+            fileSize: statSize,
+            date: Date.now(),
+          });
+        }
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          const { payload } = buildYtDlpDonePayload(id, 0, outDir, chosen);
+          mainWindow.webContents.send('download-done', payload);
+        }
         deps.updatePowerSaveBlocker();
         deps.processPending();
         return;
@@ -423,6 +557,19 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
               if (fs.existsSync(tempOut)) fs.unlinkSync(tempOut);
             } catch {}
           },
+          stopAndKeep: () => {
+            stoppingToKeepIds.add(id);
+            try {
+              ffProc.stdin?.write('q\n');
+            } catch {}
+            setTimeout(() => {
+              if (!ffProc.killed && ffProc.exitCode === null) {
+                try {
+                  ffProc.kill('SIGINT');
+                } catch {}
+              }
+            }, 1500);
+          },
           resume: async () => {},
         });
 
@@ -467,7 +614,15 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
             deps.processPending();
             return;
           }
-          if ((ffCode ?? 1) !== 0) {
+          const wasStopAndKeep = stoppingToKeepIds.has(id);
+          if (wasStopAndKeep) {
+            stoppingToKeepIds.delete(id);
+          }
+          const effectiveCode =
+            wasStopAndKeep && fs.existsSync(tempOut) && fs.statSync(tempOut).size > 0
+              ? 0
+              : ffCode ?? 1;
+          if (effectiveCode !== 0) {
             const scheduled = scheduleRetry(
               id,
               getRetryPolicyFrom(appConfig),
@@ -496,7 +651,7 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
           }
           deps.activeDownloads.delete(id);
           deps.updatePowerSaveBlocker();
-          if (ffCode === 0 && fs.existsSync(tempOut)) {
+          if (effectiveCode === 0 && fs.existsSync(tempOut)) {
             try {
               fs.renameSync(tempOut, actualOut);
             } catch {
@@ -512,7 +667,7 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
           }
 
           let statSize = 0;
-          if (ffCode === 0 && fs.existsSync(actualOut)) {
+          if (effectiveCode === 0 && fs.existsSync(actualOut)) {
             try {
               statSize = fs.statSync(actualOut).size;
             } catch {}
@@ -530,7 +685,7 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
           if (mainWindow && !mainWindow.isDestroyed()) {
             const { payload } = buildFfmpegDonePayload(
               id,
-              ffCode ?? 1,
+              effectiveCode,
               outDir,
               actualOut,
               statSize
@@ -545,9 +700,9 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
                 new Notification({ title, body }).show();
               }
             };
-            if (ffCode === 0)
+            if (effectiveCode === 0)
               sendNote('İndirme tamamlandı (VoltGet)', (opts.title || finalUrl).slice(0, 60));
-            else sendNote('İndirme hatası', `FFmpeg Hata Kodu ${ffCode}`);
+            else sendNote('İndirme hatası', `FFmpeg Hata Kodu ${effectiveCode}`);
           } catch {}
           deps.processPending();
         });
