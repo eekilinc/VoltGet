@@ -1131,6 +1131,33 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           return;
         }
         const payload = { ...(msg.data || {}) };
+        const isVideoPortal =
+          VIDEO_PORTAL_RE.test(payload.pageUrl || '') ||
+          VIDEO_PORTAL_RE.test(payload.url || '') ||
+          (payload.url && payload.url.includes('googlevideo.com'));
+        const isDirectMedia =
+          /\.(m3u8|mpd|mp4|webm|mkv|avi|mp3|m4a)($|\?)/i.test(payload.url || '') ||
+          (payload.url || '').includes('master.txt') ||
+          (payload.url || '').includes('/q/');
+        if (!isVideoPortal && !isDirectMedia) {
+          const tabId = sender?.tab?.id;
+          const dom = cleanDomain(payload.pageUrl || sender?.tab?.url || '');
+          let candidate = null;
+          if (tabId != null) {
+            candidate = pickBestStreamFromList(await getTabMedia(tabId));
+          }
+          if (!candidate && dom && domainMediaMap.has(dom)) {
+            candidate = pickBestStreamFromList(domainMediaMap.get(dom));
+          }
+          if (!candidate && lastSniffedStream && Date.now() - lastSniffedStream.time < 300000) {
+            candidate = lastSniffedStream;
+          }
+          if (candidate?.url) {
+            payload.rawUrl = candidate.url;
+            payload.url = candidate.url;
+          }
+        }
+        payload.rawUrl = payload.rawUrl || payload.url || '';
         payload.url = normalizeToMasterPlaylist(payload.url || '');
         try {
           const cookieTarget = payload.pageUrl || payload.url;

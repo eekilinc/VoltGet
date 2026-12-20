@@ -32,6 +32,7 @@ export interface SniffHandlerDeps {
 export function createSniffHandler(deps: SniffHandlerDeps) {
   async function handleIncomingSniff(data: any): Promise<void> {
     if (data && data.url) {
+      if (!data.rawUrl) data.rawUrl = data.url;
       data.url = normalizeToMasterPlaylist(data.url);
     }
     const sniffId = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);

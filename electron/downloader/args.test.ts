@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { buildYtDlpArgs, extractHdFilmEmbedId, buildFfmpegFallbackArgs } from './args.ts';
+import { decodeFfmpegErrorCode, isFfmpegHttpNotFound } from './completion.ts';
 
 describe('args.ts', () => {
   describe('extractHdFilmEmbedId', () => {
@@ -141,6 +142,14 @@ describe('args.ts', () => {
       const headersString = args[headersIndex + 1];
       expect(headersString).toContain('https://hdfilmcehennemi.mobi/video/embed/XYZ987/');
       expect(headersString).toContain('Cookie: session=123');
+    });
+  });
+
+  describe('FFmpeg AVERROR decoding', () => {
+    it('decodes Windows unsigned 32-bit FFmpeg HTTP 404 exit code 3419392776', () => {
+      expect(isFfmpegHttpNotFound(3419392776)).toBe(true);
+      expect(decodeFfmpegErrorCode(3419392776)).toContain('HTTP 404');
+      expect(decodeFfmpegErrorCode(3436169992)).toContain('HTTP 403');
     });
   });
 });

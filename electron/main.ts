@@ -436,6 +436,7 @@ const sniffController = createSniffServer({
     const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
     const opts = {
       url: data.url,
+      rawUrl: data.rawUrl || data.url,
       pageUrl: data.pageUrl,
       title: data.title || undefined,
       filename: data.filename || undefined,
@@ -520,6 +521,7 @@ const sniffHandler = createSniffHandler({
     const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
     const opts = {
       url: data.url,
+      rawUrl: data.rawUrl || data.url,
       pageUrl: data.pageUrl,
       title: data.title || data.filename,
       filename: data.filename,

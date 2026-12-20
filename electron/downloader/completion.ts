@@ -66,13 +66,60 @@ export function buildYtDlpDonePayload(
   };
 }
 
+export function decodeFfmpegErrorCode(
+  code: number | null | undefined,
+  stderrTail?: string
+): string {
+  const raw = typeof code === 'number' ? code : 1;
+  // Windows child_process exit code is unsigned 32-bit; convert to signed int32 to match FFmpeg AVERROR
+  const signed = raw > 0x7fffffff ? raw - 0x100000000 : raw;
+  const known: Record<number, string> = {
+    [-875574520]: 'HTTP 404 — Video akışı bulunamadı veya link süresi doldu',
+    [-858797304]: 'HTTP 403 — Erişim reddedildi (eksik Referer veya çerez)',
+    [-825242872]: 'HTTP 401 — Yetkisiz erişim (giriş / çerez gerekiyor)',
+    [-808465656]: 'HTTP 400 — Geçersiz akış isteği',
+    [-1043346680]: 'HTTP 5xx — Sunucu hatası',
+    [-1094995529]: 'Geçersiz medya verisi (bozuk veya şifreli akış)',
+    [-138]: 'Bağlantı zaman aşımına uğradı',
+  };
+  if (known[signed]) return known[signed];
+
+  if (stderrTail) {
+    const httpMatch = stderrTail.match(/(?:Server returned|HTTP error)\s+(\d{3}[^\r\n]*)/i);
+    if (httpMatch) return `HTTP ${httpMatch[1].trim()}`;
+    const errLine = stderrTail
+      .split(/\r?\n/)
+      .map(l => l.trim())
+      .filter(Boolean)
+      .reverse()
+      .find(l => /error|invalid|denied|not found|timed out|failed|403|404/i.test(l));
+    if (errLine) return errLine.slice(0, 140);
+  }
+  return `FFmpeg Hata Kodu ${raw}`;
+}
+
+export function isFfmpegHttpNotFound(
+  code: number | null | undefined,
+  stderrTail?: string
+): boolean {
+  const raw = typeof code === 'number' ? code : 0;
+  const signed = raw > 0x7fffffff ? raw - 0x100000000 : raw;
+  if (signed === -875574520) return true;
+  if (stderrTail && /(?:404\s+Not\s+Found|HTTP error 404|Server returned 404)/i.test(stderrTail)) {
+    return true;
+  }
+  return false;
+}
+
 export function buildFfmpegDonePayload(
   id: string,
   ffCode: number,
   outDir: string,
   actualOut: string,
-  statSize: number
+  statSize: number,
+  stderrTail?: string
 ): { payload: DonePayload; notify: { title: string; body: string } } {
+  const errDesc = ffCode === 0 ? '' : decodeFfmpegErrorCode(ffCode, stderrTail);
   return {
     payload: {
       id,
@@ -85,6 +132,6 @@ export function buildFfmpegDonePayload(
     notify:
       ffCode === 0
         ? { title: 'İndirme tamamlandı (VoltGet)', body: '' }
-        : { title: 'İndirme hatası', body: `FFmpeg Hata Kodu ${ffCode}` },
+        : { title: 'İndirme hatası', body: errDesc },
   };
 }

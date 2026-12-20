@@ -5,7 +5,9 @@ import path from 'path';
 import {
   buildFfmpegDonePayload,
   buildYtDlpDonePayload,
+  decodeFfmpegErrorCode,
   findNewestDownload,
+  isFfmpegHttpNotFound,
   shouldRunFfmpegFallback,
 } from '../downloader/completion.js';
 import { parseFfmpegProgressLine, parseYtDlpProgressLine } from '../downloader/progress.js';
@@ -69,7 +71,10 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
     const appConfig = deps.getAppConfig();
     const mainWindow = deps.getMainWindow();
 
-    let finalUrl = normalizeToMasterPlaylist(opts.url || '');
+    const rawOriginalUrl = String(opts.rawUrl || opts.url || '');
+    let finalUrl = opts.skipMasterNormalize
+      ? rawOriginalUrl
+      : normalizeToMasterPlaylist(opts.url || '');
     opts.url = finalUrl;
 
     const isYouTube =
@@ -543,6 +548,7 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
 
         log.info('[VoltGet ffmpeg fallback]', { id });
         const ffProc = spawn(ffmpegPath, ffArgs);
+        let ffStderrTail = '';
         deps.activeDownloads.set(id, {
           pause: () => {
             try {
@@ -575,6 +581,7 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
 
         ffProc.stderr.on('data', (d: Buffer) => {
           const t = d.toString();
+          ffStderrTail = (ffStderrTail + t).slice(-1500);
           const parsed = parseFfmpegProgressLine(t);
           if (parsed && mainWindow && !mainWindow.isDestroyed()) {
             mainWindow.webContents.send('download-progress', {
@@ -622,6 +629,39 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
             wasStopAndKeep && fs.existsSync(tempOut) && fs.statSync(tempOut).size > 0
               ? 0
               : ffCode ?? 1;
+          // Master playlist normalizasyonu 404 (3419392776) döndüyse ve orijinal imzalı akış farklıysa doğrudan orijinal akışı dene
+          if (
+            effectiveCode !== 0 &&
+            !opts.skipMasterNormalize &&
+            rawOriginalUrl &&
+            rawOriginalUrl !== finalUrl &&
+            isFfmpegHttpNotFound(effectiveCode, ffStderrTail)
+          ) {
+            log.info(
+              '[VoltGet] normalized master playlist returned 404; retrying with original stream URL',
+              { id }
+            );
+            try {
+              if (fs.existsSync(tempOut)) fs.unlinkSync(tempOut);
+            } catch {}
+            deps.activeDownloads.delete(id);
+            deps.activeOpts.delete(id);
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send('download-log', {
+                id,
+                text: '⚠️ Master akış 404 döndü — orijinal imzalı akış bağlantısıyla yeniden deneniyor...',
+              });
+            }
+            void doStartDownload(id, {
+              ...opts,
+              url: rawOriginalUrl,
+              rawUrl: rawOriginalUrl,
+              skipMasterNormalize: true,
+            }).catch(e =>
+              log.error('[VoltGet] original URL fallback failed', { error: String(e) })
+            );
+            return;
+          }
           if (effectiveCode !== 0) {
             const scheduled = scheduleRetry(
               id,
@@ -688,8 +728,15 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
               effectiveCode,
               outDir,
               actualOut,
-              statSize
+              statSize,
+              ffStderrTail
             );
+            if (effectiveCode !== 0) {
+              mainWindow.webContents.send('download-error', {
+                id,
+                error: decodeFfmpegErrorCode(effectiveCode, ffStderrTail),
+              });
+            }
             mainWindow.webContents.send('download-done', payload);
           }
           try {
@@ -702,7 +749,7 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
             };
             if (effectiveCode === 0)
               sendNote('İndirme tamamlandı (VoltGet)', (opts.title || finalUrl).slice(0, 60));
-            else sendNote('İndirme hatası', `FFmpeg Hata Kodu ${effectiveCode}`);
+            else sendNote('İndirme hatası', decodeFfmpegErrorCode(effectiveCode, ffStderrTail));
           } catch {}
           deps.processPending();
         });
