@@ -28,7 +28,10 @@ const optionalPageUrl = z
 export const SniffPayloadSchema = z
   .object({
     url: httpUrl,
+    rawUrl: optionalPageUrl,
     pageUrl: optionalPageUrl,
+    referer: optionalPageUrl,
+    origin: optionalPageUrl,
     title: z.string().max(4096).nullish(),
     filename: z.string().max(1024).nullish(),
     cookie: z.string().max(65536).nullish(),
@@ -43,7 +46,10 @@ export const SniffPayloadSchema = z
 export const QuickDownloadSchema = z
   .object({
     url: httpUrl,
+    rawUrl: optionalPageUrl,
     pageUrl: optionalPageUrl,
+    referer: optionalPageUrl,
+    origin: optionalPageUrl,
     title: z.string().max(4096).nullish(),
     filename: z.string().max(1024).nullish(),
     cookie: z.string().max(65536).nullish(),
@@ -226,14 +232,12 @@ export function createSniffServer(deps: SniffServerDeps) {
             lastActivity = Date.now();
             const result = await deps.handleQuickDownload(payload.data);
             if (!res.writableEnded) {
-              res
-                .writeHead(200, { 'Content-Type': 'application/json' })
-                .end(
-                  JSON.stringify({
-                    ok: true,
-                    ...(typeof result === 'object' && result ? result : {}),
-                  })
-                );
+              res.writeHead(200, { 'Content-Type': 'application/json' }).end(
+                JSON.stringify({
+                  ok: true,
+                  ...(typeof result === 'object' && result ? result : {}),
+                })
+              );
             }
             return;
           }

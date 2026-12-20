@@ -14,7 +14,7 @@ const ANY_FILE =
 const EXCLUDE =
   /(youtube\.com\/s\/search\/audio|generate_204|google.*\/search|chrome-extension|moz-extension|s\.pinimg|doubleclick|googletag|analytics|collect\?|beacon|\.jpg(\?|$)|image\d+\.jpg|\.png(\?|$)|favicon|\.css(\?|$)|\.js(\?|$)|adservice|ads\.|track|pixel)/i;
 const SITE_CDN =
-  /(playmix|cdnimages|molystream|stream\d*|video\d*|hls\d*|master\.(txt|m3u8)|\/hls\/|\/stream\/|\/playlist|\/manifest|googlevideo|manifest\.googlevideo|\.m3u8(\?|$)|\.mpd(\?|$)|videoplayback\?)/i;
+  /(playmix|cdnimages|molystream|cehennem|rplayer|rapidrame|closeload|vidmoly|stream\d*|video\d*|hls\d*|master\.(txt|m3u8)|\/hls\/|\/stream\/|\/playlist|\/manifest|googlevideo|manifest\.googlevideo|\.m3u8(\?|$)|\.mpd(\?|$)|videoplayback\?)/i;
 const IGNORED_DOWNLOAD_EXTS =
   /\.(js|mjs|cjs|jsx|ts|tsx|css|scss|less|html|htm|xhtml|php|asp|aspx|jsp|json|xml|map|svg|png|jpg|jpeg|gif|webp|ico|woff|woff2|ttf|eot|otf)($|\?)/i;
 const IGNORED_MIME = /(javascript|ecmascript|css|html|json|xml|image\/|font\/|text\/plain)/i;
@@ -41,7 +41,8 @@ let lastTokenAutoFetchAt = 0;
 const sentUrlCache = new Map();
 const interceptedDownloadUrls = new Map();
 const altBypassState = { lastAt: 0, urls: new Map() };
-const tabMediaMap = new Map(); // tabId -> Array<{ url, type, time }>
+const requestHeaderMeta = new Map(); // requestId -> { referer, origin, at }
+const tabMediaMap = new Map(); // tabId -> Array<{ url, rawUrl, type, referer, origin, time }>
 const domainMediaMap = new Map(); // domain -> Array<{ url, type, time }>
 const tabLastDomainMap = new Map(); // tabId -> domain
 const globalMediaHistory = [];
@@ -276,11 +277,17 @@ async function getTabMedia(tabId) {
 function recordTabMedia(tabId, entry) {
   if (typeof tabId !== 'number' || tabId < 0) return;
   const list = tabMediaMap.get(tabId) || [];
-  if (!list.some(x => x.url === entry.url)) {
+  const idx = list.findIndex(x => x.url === entry.url);
+  if (idx === -1) {
     const next = [entry, ...list].slice(0, 25);
     tabMediaMap.set(tabId, next);
     void persistTabMedia(tabId, next);
     void updateBadgeForTab(tabId);
+  } else if (entry.referer && !list[idx].referer) {
+    const next = [...list];
+    next[idx] = { ...next[idx], ...entry };
+    tabMediaMap.set(tabId, next);
+    void persistTabMedia(tabId, next);
   }
 }
 
@@ -512,6 +519,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
 
 async function sendToVoltGet(data, opts = {}) {
   if (!data?.url) return { ok: false, reason: 'missing_url' };
+  const rawUrl = data.rawUrl || data.url;
   data.url = normalizeToMasterPlaylist(data.url);
   const userInitiated = !!opts.userInitiated || !!data.userInitiated;
 
@@ -541,9 +549,18 @@ async function sendToVoltGet(data, opts = {}) {
 
   const safePageUrl =
     typeof data.pageUrl === 'string' && /^https?:\/\//i.test(data.pageUrl) ? data.pageUrl : '';
+  const safeReferer =
+    typeof data.referer === 'string' && /^https?:\/\//i.test(data.referer)
+      ? data.referer
+      : undefined;
+  const safeOrigin =
+    typeof data.origin === 'string' && /^https?:\/\//i.test(data.origin) ? data.origin : undefined;
   const payload = {
     url: data.url,
+    rawUrl: typeof rawUrl === 'string' && /^https?:\/\//i.test(rawUrl) ? rawUrl : undefined,
     pageUrl: safePageUrl,
+    referer: safeReferer,
+    origin: safeOrigin,
     title: typeof data.title === 'string' ? data.title : undefined,
     filename: typeof data.filename === 'string' ? data.filename : undefined,
     type: typeof data.type === 'string' ? data.type : detectType(data.url),
@@ -726,6 +743,115 @@ async function openOrFocusDesktopApp() {
   return { ok: false, protocolUrl: 'voltget://focus' };
 }
 
+function recordSniffedNetworkMedia(details, detectedType, headerMeta, isMediaFlag) {
+  const rawUrl = details.url;
+  const normalizedUrl = normalizeToMasterPlaylist(rawUrl);
+  const referer = headerMeta?.referer || details.initiator || '';
+  const origin =
+    headerMeta?.origin ||
+    (() => {
+      try {
+        return referer ? new URL(referer).origin : '';
+      } catch {
+        return '';
+      }
+    })();
+  const mediaEntry = {
+    url: normalizedUrl,
+    rawUrl,
+    type: detectedType,
+    referer,
+    origin,
+    time: Date.now(),
+  };
+
+  if (isMediaFlag) {
+    lastSniffedStream = mediaEntry;
+    const existingIdx = globalMediaHistory.findIndex(x => x.url === normalizedUrl);
+    if (existingIdx !== -1) {
+      globalMediaHistory[existingIdx] = mediaEntry;
+    } else {
+      globalMediaHistory.unshift(mediaEntry);
+      if (globalMediaHistory.length > 40) globalMediaHistory.pop();
+    }
+  }
+
+  if (details.tabId >= 0) {
+    recordTabMedia(details.tabId, mediaEntry);
+  }
+
+  if (details.initiator && isMediaFlag) {
+    const initDom = cleanDomain(details.initiator);
+    if (initDom) {
+      const idlist = domainMediaMap.get(initDom) || [];
+      if (!idlist.some(x => x.url === normalizedUrl)) {
+        domainMediaMap.set(initDom, [mediaEntry, ...idlist].slice(0, 20));
+      }
+    }
+  }
+
+  if (details.tabId >= 0) {
+    chrome.tabs.get(details.tabId, tab => {
+      if (chrome.runtime.lastError) return;
+      const pageUrl = tab?.url || '';
+      if (isDomainExcluded(pageUrl)) return;
+      const dom = cleanDomain(pageUrl);
+      if (dom && isMediaFlag) {
+        const dlist = domainMediaMap.get(dom) || [];
+        if (!dlist.some(x => x.url === normalizedUrl)) {
+          domainMediaMap.set(dom, [mediaEntry, ...dlist].slice(0, 20));
+        }
+      }
+      const targetUrl = VIDEO_PORTAL_RE.test(pageUrl) ? pageUrl : normalizedUrl;
+      void sendToVoltGet(
+        {
+          url: targetUrl,
+          rawUrl,
+          referer,
+          origin,
+          type: detectedType,
+          pageUrl,
+          title: tab?.title || '',
+        },
+        { userInitiated: false }
+      );
+    });
+  }
+}
+
+// 1. İstek başlıklarından gerçek Referer / Origin bilgisini yakala (iframe/embed CDN'leri için kritik!)
+try {
+  const onSendHeaders = details => {
+    if (!settingsCache.captureEnabled) return;
+    if (!details.requestId || !Array.isArray(details.requestHeaders)) return;
+    let referer = '';
+    let origin = '';
+    for (const h of details.requestHeaders) {
+      const n = (h.name || '').toLowerCase();
+      if (n === 'referer') referer = h.value || '';
+      else if (n === 'origin') origin = h.value || '';
+    }
+    if (referer || origin) {
+      requestHeaderMeta.set(details.requestId, { referer, origin, at: Date.now() });
+      if (requestHeaderMeta.size > 400) {
+        const firstKey = requestHeaderMeta.keys().next().value;
+        if (firstKey) requestHeaderMeta.delete(firstKey);
+      }
+    }
+  };
+  try {
+    chrome.webRequest.onBeforeSendHeaders.addListener(onSendHeaders, { urls: ['<all_urls>'] }, [
+      'requestHeaders',
+      'extraHeaders',
+    ]);
+  } catch {
+    chrome.webRequest.onBeforeSendHeaders.addListener(onSendHeaders, { urls: ['<all_urls>'] }, [
+      'requestHeaders',
+    ]);
+  }
+} catch {}
+
+// 2. URL uzantısı/deseni ile medya yakalama
 chrome.webRequest.onBeforeRequest.addListener(
   details => {
     if (!settingsCache.captureEnabled) return;
@@ -733,71 +859,87 @@ chrome.webRequest.onBeforeRequest.addListener(
     if (!url || url.length < 20) return;
     if (isChunkOrSegment(url)) return;
     if (EXCLUDE.test(url)) return;
+    if (/\/video\/\d+/i.test(url) && !MEDIA_PAT.test(url)) return;
 
     const isMedia = MEDIA_PAT.test(url) || SITE_CDN.test(url);
     const isFile = DOC_PAT.test(url) || ARCHIVE_PAT.test(url) || INSTALLER_PAT.test(url);
     if (!isMedia && !isFile) return;
     if (['stylesheet', 'image', 'font', 'ping', 'script'].includes(details.type)) return;
 
-    const normalizedUrl = normalizeToMasterPlaylist(url);
-    const detectedType = detectType(normalizedUrl);
-    const mediaEntry = { url: normalizedUrl, type: detectedType, time: Date.now() };
-
-    if (isMedia) {
-      lastSniffedStream = mediaEntry;
-      if (!globalMediaHistory.some(x => x.url === normalizedUrl)) {
-        globalMediaHistory.unshift(mediaEntry);
-        if (globalMediaHistory.length > 40) globalMediaHistory.pop();
-      }
-    }
-
-    if (details.tabId >= 0) {
-      recordTabMedia(details.tabId, mediaEntry);
-    }
-
-    if (details.initiator && isMedia) {
-      const initDom = cleanDomain(details.initiator);
-      if (initDom) {
-        const idlist = domainMediaMap.get(initDom) || [];
-        if (!idlist.some(x => x.url === normalizedUrl)) {
-          domainMediaMap.set(initDom, [mediaEntry, ...idlist].slice(0, 20));
-        }
-      }
-    }
-
-    if (details.tabId >= 0) {
-      chrome.tabs.get(details.tabId, tab => {
-        if (chrome.runtime.lastError) return;
-        const pageUrl = tab?.url || '';
-        if (isDomainExcluded(pageUrl)) return;
-        const dom = cleanDomain(pageUrl);
-        if (dom && isMedia) {
-          const dlist = domainMediaMap.get(dom) || [];
-          if (!dlist.some(x => x.url === normalizedUrl)) {
-            domainMediaMap.set(dom, [mediaEntry, ...dlist].slice(0, 20));
-          }
-        }
-        const targetUrl = VIDEO_PORTAL_RE.test(pageUrl) ? pageUrl : normalizedUrl;
-        void sendToVoltGet(
-          { url: targetUrl, type: detectedType, pageUrl, title: tab?.title || '' },
-          { userInitiated: false }
-        );
-      });
-    }
+    const detectedType = detectType(normalizeToMasterPlaylist(url));
+    recordSniffedNetworkMedia(
+      details,
+      detectedType,
+      requestHeaderMeta.get(details.requestId),
+      isMedia
+    );
   },
   { urls: ['<all_urls>'] }
 );
+
+// 3. MIME Content-Type tabanlı akış yakalama (uzantısız/gizlenmiş HLS/DASH/MP4 CDN adresleri için!)
+try {
+  chrome.webRequest.onHeadersReceived.addListener(
+    details => {
+      if (!settingsCache.captureEnabled) return;
+      if (!details.url || details.statusCode < 200 || details.statusCode >= 400) return;
+      if (isChunkOrSegment(details.url) || EXCLUDE.test(details.url)) return;
+      if (!Array.isArray(details.responseHeaders)) return;
+
+      let contentType = '';
+      let contentLength = 0;
+      for (const h of details.responseHeaders) {
+        const n = (h.name || '').toLowerCase();
+        if (n === 'content-type') contentType = (h.value || '').toLowerCase();
+        else if (n === 'content-length') contentLength = parseInt(h.value || '0', 10) || 0;
+      }
+      if (!contentType) return;
+
+      let detectedType = '';
+      if (
+        contentType.includes('application/vnd.apple.mpegurl') ||
+        contentType.includes('application/x-mpegurl') ||
+        contentType.includes('audio/mpegurl') ||
+        contentType.includes('audio/x-mpegurl')
+      ) {
+        detectedType = 'm3u8';
+      } else if (contentType.includes('application/dash+xml')) {
+        detectedType = 'mpd';
+      } else if (
+        (contentType.includes('video/mp4') ||
+          contentType.includes('video/webm') ||
+          contentType.includes('video/x-matroska')) &&
+        (contentLength === 0 || contentLength > 300_000)
+      ) {
+        detectedType = contentType.includes('webm')
+          ? 'webm'
+          : contentType.includes('matroska')
+            ? 'mkv'
+            : 'mp4';
+      }
+
+      if (!detectedType) return;
+      const meta = requestHeaderMeta.get(details.requestId);
+      recordSniffedNetworkMedia(details, detectedType, meta, true);
+    },
+    { urls: ['<all_urls>'] },
+    ['responseHeaders']
+  );
+} catch {}
 
 function pickBestStreamFromList(list) {
   if (!list || !list.length) return null;
   const master = list.find(x => /master\.(txt|m3u8)|manifest\.mpd|\/q\/\d+/i.test(x.url));
   if (master) return master;
+  const mimeM3u8 = list.find(x => x.type === 'm3u8' && !/(?:_aud|audio|tracks-a)/i.test(x.url));
+  if (mimeM3u8) return mimeM3u8;
   const mainPlaylist = list.find(
     x => /(playlist|index)\.m3u8/i.test(x.url) && !/(?:video|audio|_vid|_aud|tracks-v)/i.test(x.url)
   );
   if (mainPlaylist) return mainPlaylist;
   const mp4 = list.find(
-    x => /\.mp4($|\?)/i.test(x.url) && !/frag|segment|part|f[0-9]+/i.test(x.url)
+    x =>
+      (x.type === 'mp4' || /\.mp4($|\?)/i.test(x.url)) && !/frag|segment|part|f[0-9]+/i.test(x.url)
   );
   if (mp4) return mp4;
   const anyM3u8 = list.find(
@@ -1153,8 +1295,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             candidate = lastSniffedStream;
           }
           if (candidate?.url) {
-            payload.rawUrl = candidate.url;
+            payload.rawUrl = candidate.rawUrl || candidate.url;
             payload.url = candidate.url;
+            if (candidate.referer && !payload.referer) payload.referer = candidate.referer;
+            if (candidate.origin && !payload.origin) payload.origin = candidate.origin;
           }
         }
         payload.rawUrl = payload.rawUrl || payload.url || '';
@@ -1236,8 +1380,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             candidate = lastSniffedStream;
           }
           if (candidate) {
+            downloadData.rawUrl = candidate.rawUrl || candidate.url;
             downloadData.url = normalizeToMasterPlaylist(candidate.url);
             downloadData.type = candidate.type || 'm3u8';
+            if (candidate.referer && !downloadData.referer)
+              downloadData.referer = candidate.referer;
+            if (candidate.origin && !downloadData.origin) downloadData.origin = candidate.origin;
           }
         }
         const res = await sendToVoltGet(downloadData, { force: true, userInitiated: true });

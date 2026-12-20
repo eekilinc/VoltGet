@@ -283,9 +283,12 @@ function DialogApp() {
 
       const downloadOpts: any = {
         url: targetUrl,
+        rawUrl: data.rawUrl || rawUrl,
         outDir,
         title: finalTitle,
         pageUrl,
+        referer: data.referer || undefined,
+        origin: data.origin || undefined,
         cookie,
         asAudio: isAudioMode,
         formatId: formatToUse,

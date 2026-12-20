@@ -10,6 +10,9 @@ export interface DownloadOptions {
   outDir?: string;
   outPath?: string;
   pageUrl?: string;
+  rawUrl?: string;
+  referer?: string;
+  origin?: string;
   cookie?: string;
   speedLimitKB?: number;
   isHttp?: boolean;

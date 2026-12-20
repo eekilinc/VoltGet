@@ -188,6 +188,8 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
     const built = buildYtDlpArgs({
       finalUrl,
       pageUrl: opts.pageUrl,
+      referer: opts.referer,
+      origin: opts.origin,
       cookie: opts.cookie,
       speedLimitKB: opts.speedLimitKB ?? appConfig.speedLimitKB,
       isYouTube,
@@ -542,7 +544,13 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
         const tempOut = path.join(tempDir, `ff_${id}_${rawFileName}`);
         const ffArgs = buildFfmpegFallbackArgs(
           finalUrl,
-          { pageUrl: opts.pageUrl, cookie: opts.cookie, embedId },
+          {
+            pageUrl: opts.pageUrl,
+            referer: opts.referer,
+            origin: opts.origin,
+            cookie: opts.cookie,
+            embedId,
+          },
           tempOut
         );
 

@@ -50,7 +50,8 @@ export function isPlayerOrEmbedUrl(url: string): boolean {
   )
     return false;
   return (
-    /\/(embed|player|oynat|video\/embed|iframe)\//i.test(url) ||
+    /\/(embed|player|rplayer|vplayer|oynat|video\/embed|iframe)\//i.test(url) ||
+    /\/video\/\d+/i.test(url) ||
     url.includes('rapidrame_id') ||
     /\.(html|htm|php|asp|aspx)($|\?)/i.test(url)
   );

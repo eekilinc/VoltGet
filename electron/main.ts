@@ -438,6 +438,8 @@ const sniffController = createSniffServer({
       url: data.url,
       rawUrl: data.rawUrl || data.url,
       pageUrl: data.pageUrl,
+      referer: data.referer || undefined,
+      origin: data.origin || undefined,
       title: data.title || undefined,
       filename: data.filename || undefined,
       cookie: data.cookie || undefined,

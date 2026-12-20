@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { buildYtDlpArgs, extractHdFilmEmbedId, buildFfmpegFallbackArgs } from './args.ts';
 import { decodeFfmpegErrorCode, isFfmpegHttpNotFound } from './completion.ts';
+import { isPlayerOrEmbedUrl } from '../utils/playlist.ts';
 
 describe('args.ts', () => {
   describe('extractHdFilmEmbedId', () => {
@@ -145,11 +146,27 @@ describe('args.ts', () => {
     });
   });
 
-  describe('FFmpeg AVERROR decoding', () => {
+  describe('FFmpeg AVERROR decoding & embed/referer handling', () => {
     it('decodes Windows unsigned 32-bit FFmpeg HTTP 404 exit code 3419392776', () => {
       expect(isFfmpegHttpNotFound(3419392776)).toBe(true);
       expect(decodeFfmpegErrorCode(3419392776)).toContain('HTTP 404');
       expect(decodeFfmpegErrorCode(3436169992)).toContain('HTTP 403');
+    });
+
+    it('recognizes /video/<id> and /rplayer/ as player/embed URLs and preserves captured Referer/Origin', () => {
+      expect(isPlayerOrEmbedUrl('https://www.hdfilmcehennemi.is/video/329')).toBe(true);
+      expect(isPlayerOrEmbedUrl('https://www.hdfilmcehennemi.is/rplayer/abc')).toBe(true);
+
+      const res = buildYtDlpArgs({
+        finalUrl: 'https://cdn.example.com/hls/master.m3u8',
+        pageUrl: 'https://www.hdfilmcehennemi.is/evil-dead-burn-13/',
+        referer: 'https://www.hdfilmcehennemi.is/rplayer/xyz',
+        origin: 'https://www.hdfilmcehennemi.is',
+        speedLimitKB: 0,
+        isYouTube: false,
+      });
+      expect(res.args).toContain('Referer:https://www.hdfilmcehennemi.is/rplayer/xyz');
+      expect(res.args).toContain('Origin:https://www.hdfilmcehennemi.is');
     });
   });
 });

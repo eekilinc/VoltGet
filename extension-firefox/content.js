@@ -413,27 +413,29 @@
       }
     }
 
-    // 10. Bilinen embed iframe'leri
+    // 10. Önce yakalanmış gerçek medya akışı varsa onu tercih et (HTML iframe sayfası yerine!)
+    if (lastReportedMediaUrl) {
+      return { url: lastReportedMediaUrl, isResolved: false, playlistUrl: null };
+    }
+
+    // 11. Sayfa JSON-LD / OpenGraph video meta fallback
+    const metaVideo = extractPageMetadataVideo();
+    if (metaVideo) return { url: metaVideo, isResolved: false, playlistUrl: null };
+
+    // 12. Son çare: Bilinen embed iframe'leri
     try {
       const iframes = document.querySelectorAll('iframe');
       for (let j = 0; j < iframes.length; j++) {
         const isrc = iframes[j].src;
         if (
           isrc &&
-          (isrc.includes('molystream') || isrc.includes('/embed/') || isrc.includes('/video/'))
+          (isrc.includes('molystream') || isrc.includes('/embed/') || isrc.includes('/rplayer/'))
         ) {
           return { url: isrc, isResolved: false, playlistUrl: null };
         }
       }
     } catch {}
 
-    // 11. Sayfa JSON-LD / OpenGraph video meta fallback
-    const metaVideo = extractPageMetadataVideo();
-    if (metaVideo) return { url: metaVideo, isResolved: false, playlistUrl: null };
-
-    if (lastReportedMediaUrl) {
-      return { url: lastReportedMediaUrl, isResolved: false, playlistUrl: null };
-    }
     return { url: location.href, isResolved: false, playlistUrl: null };
   }
 
@@ -1006,6 +1008,9 @@
               type: 'user_request_download',
               data: {
                 url: realUrl,
+                rawUrl: bestStream?.rawUrl || undefined,
+                referer: bestStream?.referer || undefined,
+                origin: bestStream?.origin || undefined,
                 resolvedVideoUrl: resolved.isResolved || !!extra?.overrideUrl,
                 pageUrl: location.href,
                 title: currentLookup?.data?.title || document.title || 'Video',

@@ -3,6 +3,8 @@ import { isHlsUrl, isVideoPlatformUrl } from './url-resolver.js';
 export interface YtDlpArgsInput {
   finalUrl: string;
   pageUrl?: string;
+  referer?: string;
+  origin?: string;
   cookie?: string;
   speedLimitKB: number;
   isYouTube: boolean;
@@ -50,6 +52,8 @@ export function buildYtDlpArgs(input: YtDlpArgsInput): {
   const {
     finalUrl,
     pageUrl,
+    referer,
+    origin,
     cookie,
     speedLimitKB,
     isYouTube,
@@ -129,6 +133,17 @@ export function buildYtDlpArgs(input: YtDlpArgsInput): {
     args.push('--embed-thumbnail', '--convert-thumbnails', 'jpg');
   }
 
+  const effectiveReferer = referer?.trim() || '';
+  const effectiveOrigin =
+    origin?.trim() ||
+    (() => {
+      try {
+        return effectiveReferer ? new URL(effectiveReferer).origin : '';
+      } catch {
+        return '';
+      }
+    })();
+
   if (isHls) {
     args.push(
       '--extractor-args',
@@ -137,9 +152,18 @@ export function buildYtDlpArgs(input: YtDlpArgsInput): {
       'generic:fragment_query',
       '--hls-use-mpegts'
     );
-    if (isHdFilm && embedId) {
-      args.push('--add-header', `Referer:https://hdfilmcehennemi.mobi/video/embed/${embedId}/`);
-      args.push('--add-header', 'Origin:https://hdfilmcehennemi.mobi');
+    if (effectiveReferer) {
+      args.push('--add-header', `Referer:${effectiveReferer}`);
+      if (effectiveOrigin) args.push('--add-header', `Origin:${effectiveOrigin}`);
+    } else if (isHdFilm && embedId) {
+      let hdOrigin = 'https://hdfilmcehennemi.mobi';
+      try {
+        if (pageUrl && pageUrl.includes('hdfilmcehennemi')) {
+          hdOrigin = new URL(pageUrl).origin;
+        }
+      } catch {}
+      args.push('--add-header', `Referer:${hdOrigin}/video/embed/${embedId}/`);
+      args.push('--add-header', `Origin:${hdOrigin}`);
     } else if (finalUrl.includes('molystream')) {
       args.push('--add-header', 'Referer:https://dbx.molystream.org/');
       args.push('--add-header', 'Origin:https://dbx.molystream.org');
@@ -152,6 +176,9 @@ export function buildYtDlpArgs(input: YtDlpArgsInput): {
       }
     }
     args.push('--downloader', 'm3u8:native', '-N', '8');
+  } else if (effectiveReferer && !isVideoPlatform) {
+    args.push('--add-header', `Referer:${effectiveReferer}`);
+    if (effectiveOrigin) args.push('--add-header', `Origin:${effectiveOrigin}`);
   } else if (pageUrl && !isVideoPlatform) {
     try {
       args.push('--add-header', `Referer:${pageUrl}`);
@@ -182,13 +209,24 @@ export function buildYtDlpArgs(input: YtDlpArgsInput): {
 
 export function buildFfmpegFallbackArgs(
   finalUrl: string,
-  opts: { pageUrl?: string; cookie?: string; embedId?: string },
+  opts: { pageUrl?: string; referer?: string; origin?: string; cookie?: string; embedId?: string },
   tempOut: string
 ): string[] {
   let headers =
     'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36\r\n';
-  if (opts.embedId) {
-    headers += `Referer: https://hdfilmcehennemi.mobi/video/embed/${opts.embedId}/\r\nOrigin: https://hdfilmcehennemi.mobi\r\n`;
+  if (opts.referer) {
+    headers += `Referer: ${opts.referer}\r\n`;
+    try {
+      headers += `Origin: ${opts.origin || new URL(opts.referer).origin}\r\n`;
+    } catch {}
+  } else if (opts.embedId) {
+    let hdOrigin = 'https://hdfilmcehennemi.mobi';
+    try {
+      if (opts.pageUrl && opts.pageUrl.includes('hdfilmcehennemi')) {
+        hdOrigin = new URL(opts.pageUrl).origin;
+      }
+    } catch {}
+    headers += `Referer: ${hdOrigin}/video/embed/${opts.embedId}/\r\nOrigin: ${hdOrigin}\r\n`;
   } else if (opts.pageUrl) {
     try {
       headers += `Referer: ${opts.pageUrl}\r\nOrigin: ${new URL(opts.pageUrl).origin}\r\n`;
