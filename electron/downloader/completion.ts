@@ -108,6 +108,19 @@ export function decodeFfmpegErrorCode(
   if (known[signed]) return known[signed];
 
   if (stderrTail) {
+    const directHttp = stderrTail.match(/\bHTTP\s+(401|403|404|410)\b/i);
+    if (directHttp) {
+      const status = Number(directHttp[1]);
+      if (status === 404 || status === 410) {
+        return `HTTP ${status} — Video akışı bulunamadı veya link süresi doldu${signedHint}`;
+      }
+      if (status === 403) {
+        return `HTTP 403 — Erişim reddedildi${signedHint || ' (eksik Referer veya çerez)'}`;
+      }
+      if (status === 401) {
+        return 'HTTP 401 — Yetkisiz erişim (giriş / çerez gerekiyor)';
+      }
+    }
     const httpMatch = stderrTail.match(/(?:Server returned|HTTP error)\s+(\d{3}[^\r\n]*)/i);
     if (httpMatch) return `HTTP ${httpMatch[1].trim()}${signedHint}`;
     const errLine = stderrTail

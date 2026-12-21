@@ -288,9 +288,17 @@ function recordTabMedia(tabId, entry) {
     tabMediaMap.set(tabId, next);
     void persistTabMedia(tabId, next);
     void updateBadgeForTab(tabId);
-  } else if (entry.referer && !list[idx].referer) {
-    const next = [...list];
-    next[idx] = { ...next[idx], ...entry };
+  } else {
+    // Her zaman en taze başlıklar (onSendHeaders Referer/Origin/Cookie/UA) ve en yeni zaman damgasıyla güncelle
+    const merged = {
+      ...list[idx],
+      ...entry,
+      referer: entry.referer || list[idx].referer,
+      origin: entry.origin || list[idx].origin,
+      cookie: entry.cookie || list[idx].cookie,
+      userAgent: entry.userAgent || list[idx].userAgent,
+    };
+    const next = [merged, ...list.filter((_, i) => i !== idx)].slice(0, 25);
     tabMediaMap.set(tabId, next);
     void persistTabMedia(tabId, next);
   }
@@ -490,6 +498,7 @@ chrome.tabs.onActivated.addListener(({ tabId }) => {
 
 chrome.tabs.onRemoved.addListener(tabId => {
   tabMediaMap.delete(tabId);
+  tabMaybeMap.delete(tabId);
   tabLastDomainMap.delete(tabId);
   try {
     chrome.storage?.session?.remove(`tabMedia_${tabId}`);
@@ -497,15 +506,17 @@ chrome.tabs.onRemoved.addListener(tabId => {
 });
 
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
-  if (changeInfo.status === 'loading' && changeInfo.url) {
-    const newDom = cleanDomain(changeInfo.url);
-    const prevDom = tabLastDomainMap.get(tabId);
-    if (prevDom && newDom && prevDom !== newDom) {
-      tabMediaMap.delete(tabId);
-      try {
-        chrome.storage?.session?.remove(`tabMedia_${tabId}`);
-      } catch {}
-      if (settingsCache.autoClearOnNavigate) {
+  // Her sayfa yenileme (F5) veya yeni sayfaya geçişte eski/süresi dolmuş token'lı akışları hemen temizle!
+  if (changeInfo.status === 'loading') {
+    tabMediaMap.delete(tabId);
+    tabMaybeMap.delete(tabId);
+    try {
+      chrome.storage?.session?.remove(`tabMedia_${tabId}`);
+    } catch {}
+    if (changeInfo.url) {
+      const newDom = cleanDomain(changeInfo.url);
+      const prevDom = tabLastDomainMap.get(tabId);
+      if (prevDom && newDom && prevDom !== newDom && settingsCache.autoClearOnNavigate) {
         try {
           const { items = [] } = await chrome.storage.local.get('items');
           const kept = items.filter(
@@ -514,8 +525,8 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
           await chrome.storage.local.set({ items: kept });
         } catch {}
       }
+      if (newDom) tabLastDomainMap.set(tabId, newDom);
     }
-    if (newDom) tabLastDomainMap.set(tabId, newDom);
     void updateBadgeForTab(tabId);
   } else if (changeInfo.status === 'complete' && tab?.id != null) {
     void updateBadgeForTab(tab.id);
@@ -950,7 +961,9 @@ try {
   }
 } catch {}
 
-// 2. URL uzantısı/deseni ile medya yakalama
+// 2. Doğrudan dosya (belge/arşiv/kurulum) isteklerini URL'den yakala;
+// Medya akışlarını (HLS/DASH/MP4) ise onSendHeaders + 200 OK yanıtı geldikten SONRA onHeadersReceived içinde yakala
+// (böylece gerçek Referer, Origin, Cookie ve User-Agent başlıkları her zaman eksiksiz eşleşir!).
 chrome.webRequest.onBeforeRequest.addListener(
   details => {
     if (!settingsCache.captureEnabled) return;
@@ -958,44 +971,46 @@ chrome.webRequest.onBeforeRequest.addListener(
     if (!url || url.length < 20) return;
     if (isChunkOrSegment(url)) return;
     if (EXCLUDE.test(url)) return;
-    if (/\/video\/\d+/i.test(url) && !MEDIA_PAT.test(url)) return;
-
-    const isMedia = MEDIA_PAT.test(url) || SITE_CDN.test(url);
-    const isFile = DOC_PAT.test(url) || ARCHIVE_PAT.test(url) || INSTALLER_PAT.test(url);
-    if (!isMedia && !isFile) return;
     if (['stylesheet', 'image', 'font', 'ping', 'script'].includes(details.type)) return;
 
-    const detectedType = detectType(normalizeToMasterPlaylist(url));
+    const isFile = DOC_PAT.test(url) || ARCHIVE_PAT.test(url) || INSTALLER_PAT.test(url);
+    if (!isFile) return;
+
+    const detectedType = detectType(url);
     recordSniffedNetworkMedia(
       details,
       detectedType,
       requestHeaderMeta.get(details.requestId),
-      isMedia
+      false
     );
   },
   { urls: ['<all_urls>'] }
 );
 
-// 3. MIME Content-Type tabanlı akış yakalama + gizli text/plain (.txt) manifest aday kaydı
+// 3. Başarılı (200-299) medya akışı yakalama: URL deseni + MIME Content-Type + gizli text/plain (.txt) manifest adayları
+// Bu aşamada onSendHeaders zaten çalışmış olduğundan requestHeaderMeta GERÇEK Referer/Origin/Cookie/UA taşır!
 try {
   chrome.webRequest.onHeadersReceived.addListener(
     details => {
       if (!settingsCache.captureEnabled) return;
-      if (!details.url || details.statusCode < 200 || details.statusCode >= 400) return;
+      if (!details.url || details.url.length < 20) return;
+      if (details.statusCode < 200 || details.statusCode >= 300) return;
       if (isChunkOrSegment(details.url) || EXCLUDE.test(details.url)) return;
-      if (!Array.isArray(details.responseHeaders)) return;
+      if (['stylesheet', 'image', 'font', 'ping', 'script'].includes(details.type)) return;
+      if (/\/video\/\d+/i.test(details.url) && !MEDIA_PAT.test(details.url)) return;
 
+      const meta = requestHeaderMeta.get(details.requestId);
       let contentType = '';
       let contentLength = 0;
-      for (const h of details.responseHeaders) {
+      for (const h of details.responseHeaders || []) {
         const n = (h.name || '').toLowerCase();
         if (n === 'content-type') contentType = (h.value || '').toLowerCase();
         else if (n === 'content-length') contentLength = parseInt(h.value || '0', 10) || 0;
       }
-      if (!contentType) return;
 
-      const meta = requestHeaderMeta.get(details.requestId);
+      const urlIsMedia = MEDIA_PAT.test(details.url) || SITE_CDN.test(details.url);
       let detectedType = '';
+
       if (
         contentType.includes('application/vnd.apple.mpegurl') ||
         contentType.includes('application/x-mpegurl') ||
@@ -1016,6 +1031,8 @@ try {
           : contentType.includes('matroska')
             ? 'mkv'
             : 'mp4';
+      } else if (urlIsMedia && !contentType.includes('text/html')) {
+        detectedType = detectType(normalizeToMasterPlaylist(details.url));
       } else if (
         details.tabId >= 0 &&
         (details.type === 'xmlhttprequest' || details.type === 'other') &&
@@ -1026,7 +1043,6 @@ try {
         contentLength < 512_000 &&
         details.statusCode !== 206
       ) {
-        // Olası gizli HLS/DASH manifest (örn. fastplay.mom/.../master.txt?verify=...) -> maybe listesine kaydet
         const existing = tabMaybeMap.get(details.tabId) || [];
         if (!existing.some(m => m.url === details.url)) {
           tabMaybeMap.set(
