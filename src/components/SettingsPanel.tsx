@@ -3,6 +3,7 @@ import { useAppSettings } from '../context/AppSettingsContext';
 import { useToast } from '../context/ToastContext';
 import { ACCENTS, AccentColor, ThemeMode } from '../theme';
 import { LANGS, Lang } from '../i18n';
+import { formatBytes } from '../utils/speed';
 import ExtensionInstallModal from './ExtensionInstallModal';
 
 export default function SettingsPanel() {
@@ -29,9 +30,13 @@ export default function SettingsPanel() {
   const [extModalOpen, setExtModalOpen] = useState(false);
   const [zipping, setZipping] = useState(false);
   const [appUpdateState, setAppUpdateState] = useState<
-    'idle' | 'checking' | 'available' | 'downloaded' | 'uptodate'
+    'idle' | 'checking' | 'available' | 'downloading' | 'downloaded' | 'uptodate' | 'error'
   >('idle');
   const [appUpdateVersion, setAppUpdateVersion] = useState('');
+  const [appUpdateProgress, setAppUpdateProgress] = useState(0);
+  const [appUpdateError, setAppUpdateError] = useState('');
+  const [appUpdateReleaseUrl, setAppUpdateReleaseUrl] = useState('');
+  const [appUpdatePortable, setAppUpdatePortable] = useState(false);
   const [siteHost, setSiteHost] = useState('');
   const [siteUser, setSiteUser] = useState('');
   const [sitePass, setSitePass] = useState('');
@@ -43,22 +48,51 @@ export default function SettingsPanel() {
   const [ruleHeaders, setRuleHeaders] = useState('');
   const [ruleMaxConn, setRuleMaxConn] = useState(0);
   const [ruleProxy, setRuleProxy] = useState('');
+  // İndirme İstatistikleri
+  const [downloadStats, setDownloadStats] = useState<{
+    totalFiles: number;
+    totalBytes: number;
+    byCategory: Record<string, { count: number; bytes: number }>;
+    topDomains: Array<{ domain: string; count: number; bytes: number }>;
+    recentDays: Array<{ date: string; count: number; bytes: number }>;
+  } | null>(null);
 
   useEffect(() => {
     window.api?.getDefaultDir().then(setOutDir);
     window.api?.getYtDlpStatus().then(setStatus);
     window.api?.getConfig().then(setCfg);
     window.api
+      ?.getDownloadStats?.()
+      .then(setDownloadStats)
+      .catch(() => {});
+    window.api
       ?.checkYtDlpUpdate()
       .then(setUpdateInfo)
       .catch(() => {});
 
     const offUpd1 = window.api?.onUpdateAvailable?.((info: any) => {
-      setAppUpdateState('available');
+      setAppUpdateState(info?.portable ? 'available' : 'downloading');
+      setAppUpdateError('');
       if (info?.version) setAppUpdateVersion(info.version);
+      if (info?.releaseUrl) setAppUpdateReleaseUrl(info.releaseUrl);
+      setAppUpdatePortable(!!info?.portable);
+    });
+    const offUpdProg = window.api?.onUpdateProgress?.((p: any) => {
+      setAppUpdateState('downloading');
+      setAppUpdateProgress(Math.round(Number(p?.percent || 0)));
+    });
+    const offUpdNone = window.api?.onUpdateNotAvailable?.(() => {
+      setAppUpdateState('uptodate');
+      setAppUpdateError('');
+    });
+    const offUpdErr = window.api?.onUpdateError?.((e: any) => {
+      setAppUpdateState('error');
+      setAppUpdateError(String(e?.message || 'Güncelleme kontrolü başarısız'));
     });
     const offUpd2 = window.api?.onUpdateDownloaded?.((info: any) => {
       setAppUpdateState('downloaded');
+      setAppUpdateProgress(100);
+      setAppUpdateError('');
       if (info?.version) setAppUpdateVersion(info.version);
     });
     window.api?.getExtensionStatus?.().then((res: any) => {
@@ -71,6 +105,15 @@ export default function SettingsPanel() {
     return () => {
       try {
         offUpd1?.();
+      } catch {}
+      try {
+        offUpdProg?.();
+      } catch {}
+      try {
+        offUpdNone?.();
+      } catch {}
+      try {
+        offUpdErr?.();
       } catch {}
       try {
         offUpd2?.();
@@ -115,14 +158,39 @@ export default function SettingsPanel() {
 
   async function checkAppUpdate() {
     setAppUpdateState('checking');
+    setAppUpdateError('');
+    setAppUpdateProgress(0);
     try {
-      await window.api?.checkForUpdates?.();
-      setTimeout(() => {
-        setAppUpdateState(s => (s === 'checking' ? 'uptodate' : s));
-      }, 15000);
+      const res: any = await window.api?.checkForUpdates?.();
+      if (!res) {
+        setAppUpdateState('idle');
+        return;
+      }
+      if (res.version) setAppUpdateVersion(res.version);
+      if (res.releaseUrl) setAppUpdateReleaseUrl(res.releaseUrl);
+      if (res.status === 'uptodate') {
+        setAppUpdateState('uptodate');
+        toast.info(t('updateNotAvailable') || 'Uygulama güncel');
+      } else if (res.status === 'portable-available') {
+        setAppUpdatePortable(true);
+        setAppUpdateState('available');
+        toast.success(`Yeni sürüm mevcut: v${res.version}`);
+      } else if (res.status === 'available') {
+        setAppUpdatePortable(false);
+        setAppUpdateState('downloading');
+        toast.info(`Yeni sürüm v${res.version} indiriliyor...`);
+      } else if (res.status === 'error') {
+        setAppUpdateState('error');
+        setAppUpdateError(res.error || 'Güncelleme kontrol edilemedi');
+        toast.error(res.error || 'Güncelleme kontrol edilemedi');
+      } else if (res.status === 'dev') {
+        setAppUpdateState('uptodate');
+      }
     } catch (e: any) {
-      setAppUpdateState('idle');
-      toast.error(t('error') + ': ' + String(e?.message || e));
+      const msg = String(e?.message || e);
+      setAppUpdateState('error');
+      setAppUpdateError(msg);
+      toast.error(t('error') + ': ' + msg);
     }
   }
 
@@ -1728,6 +1796,209 @@ export default function SettingsPanel() {
         </div>
       </div>
 
+      {/* İndirme İstatistikleri & Ayar Yedekleme */}
+      <div className="card-premium" style={{ borderRadius: 18, padding: 18 }}>
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: 8,
+          }}
+        >
+          <div style={{ fontWeight: 800, fontSize: 13 }}>
+            📊 İndirme İstatistikleri & Ayar Yedekleme
+          </div>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button
+              type="button"
+              onClick={async () => {
+                try {
+                  const res = await window.api?.exportSettings?.();
+                  if (res && !res.canceled) {
+                    toast.success('Ayarlar JSON dosyası olarak dışa aktarıldı');
+                  }
+                } catch (e: any) {
+                  toast.error(String(e?.message || e));
+                }
+              }}
+              style={{
+                background: 'var(--panel-2)',
+                color: 'var(--text)',
+                border: '1px solid var(--border)',
+                padding: '6px 12px',
+                borderRadius: 9,
+                fontSize: 11,
+                fontWeight: 700,
+              }}
+            >
+              💾 Ayarları Dışa Aktar
+            </button>
+            <button
+              type="button"
+              onClick={async () => {
+                try {
+                  const res = await window.api?.importSettings?.();
+                  if (res && !res.canceled && res.config) {
+                    setCfg(res.config);
+                    toast.success('Ayarlar başarıyla içe aktarıldı');
+                  }
+                } catch (e: any) {
+                  toast.error('İçe aktarma hatası: ' + String(e?.message || e));
+                }
+              }}
+              style={{
+                background: 'var(--panel-2)',
+                color: 'var(--text)',
+                border: '1px solid var(--border)',
+                padding: '6px 12px',
+                borderRadius: 9,
+                fontSize: 11,
+                fontWeight: 700,
+              }}
+            >
+              📂 Ayarları İçe Aktar
+            </button>
+          </div>
+        </div>
+
+        {downloadStats && (
+          <div style={{ marginTop: 12, display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 8 }}>
+              <div
+                style={{
+                  padding: '10px 12px',
+                  borderRadius: 12,
+                  background: 'var(--panel-2)',
+                  border: '1px solid var(--border)',
+                }}
+              >
+                <div className="text-muted" style={{ fontSize: 10, fontWeight: 700 }}>
+                  TOPLAM İNDİRİLEN
+                </div>
+                <div
+                  style={{
+                    fontSize: 18,
+                    fontWeight: 900,
+                    color: 'var(--text-bright)',
+                    marginTop: 2,
+                  }}
+                >
+                  {formatBytes(downloadStats.totalBytes)}
+                </div>
+              </div>
+              <div
+                style={{
+                  padding: '10px 12px',
+                  borderRadius: 12,
+                  background: 'var(--panel-2)',
+                  border: '1px solid var(--border)',
+                }}
+              >
+                <div className="text-muted" style={{ fontSize: 10, fontWeight: 700 }}>
+                  TAMAMLANAN DOSYA
+                </div>
+                <div
+                  style={{
+                    fontSize: 18,
+                    fontWeight: 900,
+                    color: 'var(--text-bright)',
+                    marginTop: 2,
+                  }}
+                >
+                  {downloadStats.totalFiles}
+                </div>
+              </div>
+              <div
+                style={{
+                  padding: '10px 12px',
+                  borderRadius: 12,
+                  background: 'var(--panel-2)',
+                  border: '1px solid var(--border)',
+                }}
+              >
+                <div className="text-muted" style={{ fontSize: 10, fontWeight: 700 }}>
+                  EN ÇOK KULLANILAN
+                </div>
+                <div
+                  style={{
+                    fontSize: 13,
+                    fontWeight: 800,
+                    color: 'var(--accent-solid)',
+                    marginTop: 5,
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  {downloadStats.topDomains[0]?.domain || '—'}
+                </div>
+              </div>
+            </div>
+
+            {downloadStats.topDomains.length > 0 && (
+              <div
+                style={{
+                  padding: 10,
+                  borderRadius: 12,
+                  background: 'var(--panel-2)',
+                  border: '1px solid var(--border)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 6,
+                }}
+              >
+                <div style={{ fontSize: 11, fontWeight: 700, color: 'var(--muted)' }}>
+                  En Çok İndirilen Siteler
+                </div>
+                {downloadStats.topDomains.slice(0, 5).map(d => {
+                  const pct =
+                    downloadStats.totalBytes > 0
+                      ? Math.max(4, Math.round((d.bytes / downloadStats.totalBytes) * 100))
+                      : 10;
+                  return (
+                    <div
+                      key={d.domain}
+                      style={{ display: 'flex', flexDirection: 'column', gap: 3 }}
+                    >
+                      <div
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          fontSize: 11,
+                        }}
+                      >
+                        <span style={{ fontWeight: 600 }}>{d.domain}</span>
+                        <span className="text-muted tech-mono">
+                          {d.count} dosya • {formatBytes(d.bytes)}
+                        </span>
+                      </div>
+                      <div
+                        style={{
+                          height: 5,
+                          borderRadius: 99,
+                          background: 'var(--panel-3)',
+                          overflow: 'hidden',
+                        }}
+                      >
+                        <div
+                          style={{
+                            width: `${pct}%`,
+                            height: '100%',
+                            background: 'var(--accent-solid)',
+                          }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
       <div className="card-premium" style={{ borderRadius: 18, padding: 18 }}>
         <div style={{ fontWeight: 800, fontSize: 13 }}>{t('settingsTools')}</div>
         {status ? (
@@ -1799,16 +2070,45 @@ export default function SettingsPanel() {
                 <span>{t('appUpdateTitle')}</span>
                 <span className="text-muted" style={{ fontSize: 11 }}>
                   {appUpdateState === 'checking'
-                    ? t('updating')
-                    : appUpdateState === 'available'
-                      ? `${t('updateAvailable')} ${appUpdateVersion}`
-                      : appUpdateState === 'downloaded'
-                        ? t('updateDownloaded')
-                        : appUpdateState === 'uptodate'
-                          ? t('updateNotAvailable')
-                          : ''}
+                    ? 'Kontrol ediliyor...'
+                    : appUpdateState === 'downloading'
+                      ? `İndiriliyor v${appUpdateVersion} (%${appUpdateProgress})`
+                      : appUpdateState === 'available'
+                        ? `${t('updateAvailable')} v${appUpdateVersion}`
+                        : appUpdateState === 'downloaded'
+                          ? `${t('updateDownloaded')} (v${appUpdateVersion})`
+                          : appUpdateState === 'uptodate'
+                            ? `✓ ${t('updateNotAvailable')}`
+                            : appUpdateState === 'error'
+                              ? '⚠️ Hata'
+                              : ''}
                 </span>
               </div>
+              {appUpdateState === 'downloading' && (
+                <div
+                  style={{
+                    marginTop: 6,
+                    height: 6,
+                    borderRadius: 99,
+                    background: 'var(--panel-3)',
+                    overflow: 'hidden',
+                  }}
+                >
+                  <div
+                    style={{
+                      width: `${Math.max(4, Math.min(100, appUpdateProgress))}%`,
+                      height: '100%',
+                      background: 'var(--accent-solid)',
+                      transition: 'width 0.2s ease',
+                    }}
+                  />
+                </div>
+              )}
+              {appUpdateState === 'error' && appUpdateError && (
+                <div style={{ marginTop: 6, fontSize: 11, color: 'var(--badge-danger-text)' }}>
+                  {appUpdateError}
+                </div>
+              )}
               <label
                 style={{
                   display: 'flex',
@@ -1826,10 +2126,10 @@ export default function SettingsPanel() {
                 />{' '}
                 {t('appAutoUpdate')}
               </label>
-              <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+              <div style={{ display: 'flex', gap: 8, marginTop: 8, flexWrap: 'wrap' }}>
                 <button
                   onClick={checkAppUpdate}
-                  disabled={appUpdateState === 'checking'}
+                  disabled={appUpdateState === 'checking' || appUpdateState === 'downloading'}
                   style={{
                     flex: 1,
                     background: 'var(--panel)',
@@ -1844,6 +2144,24 @@ export default function SettingsPanel() {
                 >
                   🔄 {t('checkUpdates')}
                 </button>
+                {appUpdateState === 'available' && appUpdatePortable && appUpdateReleaseUrl && (
+                  <button
+                    onClick={() => window.api?.openExternal?.(appUpdateReleaseUrl)}
+                    className="brand-gradient"
+                    style={{
+                      flex: 1,
+                      color: '#fff',
+                      border: 0,
+                      padding: '8px 12px',
+                      borderRadius: 10,
+                      fontSize: 12,
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    ⬇️ Sürümü İndir (v{appUpdateVersion})
+                  </button>
+                )}
                 {appUpdateState === 'downloaded' && (
                   <button
                     onClick={() => window.api?.quitAndInstall?.()}

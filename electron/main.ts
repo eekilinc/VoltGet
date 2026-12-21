@@ -474,6 +474,12 @@ const sniffController = createSniffServer({
     );
     return { id, started: true };
   },
+  handleGrabPage: data => {
+    notificationHelper.focusMainWindow({ switchToDownloads: true });
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('open-link-grabber', data);
+    }
+  },
   getMainWindow: () => mainWindow,
   onFocusApp: () => notificationHelper.focusMainWindow({ switchToDownloads: true }),
 });
@@ -654,25 +660,57 @@ if (!gotTheLock) {
       setupAutoUpdater({
         onAvailable: info => {
           if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send('update-available', {
-              version: (info as any)?.version || '',
-            });
+            mainWindow.webContents.send('update-available', info);
+          }
+        },
+        onProgress: progress => {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('update-progress', progress);
+          }
+        },
+        onNotAvailable: info => {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('update-not-available', info);
+          }
+        },
+        onError: message => {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('update-error', { message });
           }
         },
         onDownloaded: info => {
           if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send('update-downloaded', {
-              version: (info as any)?.version || '',
-            });
+            mainWindow.webContents.send('update-downloaded', info);
           }
+          showAppNotification(
+            'VoltGet Güncellemesi Hazır',
+            `v${info.version} indirildi. Kurmak için uygulamayı yeniden başlatın.`
+          );
         },
       });
-      if (app.isPackaged && appConfig.appAutoUpdate !== false) checkForUpdates(false);
+      if (app.isPackaged && appConfig.appAutoUpdate !== false) {
+        setTimeout(() => {
+          void checkForUpdates(false);
+        }, 4000);
+      }
     } catch {}
 
     ipcMain.handle('check-for-updates', async () => checkForUpdates(true));
     ipcMain.handle('quit-and-install', async () => {
-      quitAndInstallUpdate();
+      // KRİTİK: before-quit event.preventDefault() yapıp NSIS kurulumunu iptal etmesin diye kuyruğu önce kaydet!
+      isQuitting = true;
+      try {
+        await flushQueue();
+      } catch {}
+      queueFlushedForQuit = true;
+      try {
+        miniWindow.hide();
+      } catch {}
+      try {
+        getWss()?.close();
+        getSniffServer()?.close();
+      } catch {}
+      setImmediate(() => quitAndInstallUpdate());
       return true;
     });
     ipcMain.handle('toggle-mini-mode', async (_e, force?: boolean) => {
@@ -932,9 +970,17 @@ registerExtensionIpc({
 
 registerZipIpc({
   getAppConfig: () => appConfig,
+  saveAppConfig: (cfg: any) => {
+    appConfig = mergeWithDefaults(cfg) as unknown as AppConfig;
+    saveConfig(appConfig);
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('config-changed', appConfig);
+    }
+  },
   getDefaultDir: getDefaultDownloadDir,
   getProxyAgent: () => getProxyAgent(appConfig.proxy as any),
   addDownloadToHistory,
+  loadHistory,
 });
 
 function getExtensionDir(targetBrowser?: string): string {

@@ -53,6 +53,8 @@ interface NewDownloadModalProps {
   onClose: () => void;
   outDir: string;
   initialUrl?: string;
+  initialMode?: 'single' | 'batch' | 'grabber';
+  initialGrabCategory?: string;
   onStartDownload: (opts: any) => Promise<any>;
 }
 
@@ -61,13 +63,28 @@ export default function NewDownloadModal({
   onClose,
   outDir,
   initialUrl = '',
+  initialMode = 'single',
+  initialGrabCategory = 'all',
   onStartDownload,
 }: NewDownloadModalProps) {
   const { t } = useAppSettings();
   const toast = useToast();
-  const [panelMode, setPanelMode] = useState<'single' | 'batch'>('single');
+  const [panelMode, setPanelMode] = useState<'single' | 'batch' | 'grabber'>(initialMode);
   const [url, setUrl] = useState(initialUrl);
   const [batchText, setBatchText] = useState('');
+  // Akıllı Link Yakalayıcı (Grabber) durumu
+  const [grabUrl, setGrabUrl] = useState('');
+  const [grabLoading, setGrabLoading] = useState(false);
+  const [grabResult, setGrabResult] = useState<{
+    pageUrl: string;
+    pageTitle: string;
+    sourceType: string;
+    items: Array<{ url: string; name: string; ext: string; category: string; size?: number }>;
+  } | null>(null);
+  const [grabCategory, setGrabCategory] = useState<string>('all');
+  const [grabSearch, setGrabSearch] = useState<string>('');
+  const [selectedGrabUrls, setSelectedGrabUrls] = useState<Set<string>>(new Set());
+  const [grabAdding, setGrabAdding] = useState(false);
   const [info, setInfo] = useState<Info | null>(null);
   const [selectedFormat, setSelectedFormat] = useState<string>('');
   const [asAudio, setAsAudio] = useState(false);
@@ -127,7 +144,12 @@ export default function NewDownloadModal({
   useEffect(() => {
     if (isOpen) {
       setTargetDir(outDir);
-      if (initialUrl) {
+      setPanelMode(initialMode || 'single');
+      if (initialMode === 'grabber' && initialUrl) {
+        setGrabUrl(initialUrl);
+        setGrabCategory(initialGrabCategory || 'all');
+        void handleGrabScan(initialUrl, initialGrabCategory || 'all');
+      } else if (initialUrl) {
         setUrl(initialUrl);
         analyze(initialUrl);
       } else {
@@ -148,7 +170,7 @@ export default function NewDownloadModal({
       setStarting(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOpen, initialUrl]);
+  }, [isOpen, initialUrl, initialMode, initialGrabCategory]);
 
   if (!isOpen) return null;
 
@@ -291,6 +313,67 @@ export default function NewDownloadModal({
     }
   }
 
+  async function handleGrabScan(targetUrl?: string, forcedCat?: string) {
+    const u = (targetUrl ?? grabUrl).trim();
+    if (!u || !window.api?.grabLinksFromUrl) return;
+    setError('');
+    setGrabLoading(true);
+    setGrabResult(null);
+    try {
+      const res = await window.api.grabLinksFromUrl(u);
+      setGrabResult(res);
+      const catFilter = forcedCat ?? grabCategory;
+      const matching = res.items.filter(it => catFilter === 'all' || it.category === catFilter);
+      setSelectedGrabUrls(new Set(matching.map(it => it.url)));
+      if (res.items.length === 0) {
+        toast.warning('Bu sayfada indirilebilir dosya bağlantısı bulunamadı');
+      } else {
+        toast.success(`${res.items.length} indirilebilir dosya bulundu`);
+      }
+    } catch (e: any) {
+      setError(`Sayfa taranamadı: ${String(e?.message || e)}`);
+    } finally {
+      setGrabLoading(false);
+    }
+  }
+
+  async function handleGrabEnqueue() {
+    if (!grabResult || selectedGrabUrls.size === 0 || grabAdding) return;
+    setGrabAdding(true);
+    try {
+      const picked = grabResult.items.filter(it => selectedGrabUrls.has(it.url));
+      for (const item of picked) {
+        await onStartDownload({
+          url: item.url,
+          title: item.name,
+          filename: item.name,
+          outDir: targetDir || outDir,
+          speedLimitKB: speedLimitKB > 0 ? speedLimitKB : undefined,
+          segments,
+        });
+      }
+      toast.success(`${picked.length} dosya kuyruğa eklendi`);
+      onClose();
+    } catch (e: any) {
+      toast.error(String(e?.message || e));
+    } finally {
+      setGrabAdding(false);
+    }
+  }
+
+  const filteredGrabItems =
+    grabResult?.items.filter(it => {
+      if (grabCategory !== 'all' && it.category !== grabCategory) return false;
+      if (
+        grabSearch.trim() &&
+        !it.name.toLowerCase().includes(grabSearch.trim().toLowerCase()) &&
+        !it.ext.toLowerCase().includes(grabSearch.trim().toLowerCase())
+      ) {
+        return false;
+      }
+      return true;
+    }) || [];
+
   const looksLikeZip = /\.zip($|\?)/i.test(url.trim());
   const videoFormats = info?.formats?.filter(f => !f.isAudioOnly && f.height > 0) || [];
   const audioFormats = info?.formats?.filter(f => f.isAudioOnly) || [];
@@ -402,6 +485,21 @@ export default function NewDownloadModal({
                 }}
               >
                 {t('batchExtractor') || 'Toplu (Batch)'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setPanelMode('grabber')}
+                style={{
+                  padding: '4px 10px',
+                  borderRadius: 6,
+                  border: 0,
+                  fontSize: 11,
+                  fontWeight: 700,
+                  background: panelMode === 'grabber' ? 'var(--accent-solid)' : 'transparent',
+                  color: panelMode === 'grabber' ? '#fff' : 'var(--muted)',
+                }}
+              >
+                🔗 Link Tara
               </button>
             </div>
 
@@ -1457,7 +1555,7 @@ export default function NewDownloadModal({
                 )}
               </div>
             </>
-          ) : (
+          ) : panelMode === 'batch' ? (
             /* Batch / Toplu Mod */
             <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
               <div style={{ fontSize: 12, color: 'var(--muted)' }}>
@@ -1498,6 +1596,278 @@ export default function NewDownloadModal({
                   <span>Tümünü MP3 / Ses Olarak İndir</span>
                 </label>
               </div>
+            </div>
+          ) : (
+            /* Akıllı Link Yakalayıcı (GitHub Releases, Hugging Face, Index of, Web Sayfası) */
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div style={{ fontSize: 12, color: 'var(--muted)' }}>
+                GitHub Releases, Hugging Face, <code>Index of /</code> dizini veya herhangi bir web
+                sayfasının adresini yapıştırın; tüm indirilebilir dosyaları kategorilere ayırıp
+                listeler.
+              </div>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <input
+                  type="text"
+                  value={grabUrl}
+                  onChange={e => setGrabUrl(e.target.value)}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter') void handleGrabScan();
+                  }}
+                  placeholder="https://github.com/owner/repo/releases veya https://.../index/"
+                  style={{
+                    flex: 1,
+                    padding: '9px 12px',
+                    borderRadius: 10,
+                    background: 'var(--panel-2)',
+                    border: '1px solid var(--border)',
+                    color: 'var(--text-bright)',
+                    fontSize: 12,
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleGrabScan()}
+                  disabled={grabLoading || !grabUrl.trim()}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    padding: '0 14px',
+                    borderRadius: 10,
+                    border: 0,
+                    background: 'var(--accent-solid)',
+                    color: '#fff',
+                    fontSize: 12,
+                    fontWeight: 700,
+                  }}
+                >
+                  {grabLoading ? (
+                    <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
+                  ) : (
+                    <Sparkles size={14} />
+                  )}
+                  <span>{grabLoading ? 'Taranıyor...' : 'Sayfayı Tara'}</span>
+                </button>
+              </div>
+
+              {error && (
+                <div
+                  style={{
+                    padding: '8px 10px',
+                    borderRadius: 8,
+                    background: 'var(--badge-danger-bg)',
+                    color: 'var(--badge-danger-text)',
+                    fontSize: 11,
+                  }}
+                >
+                  {error}
+                </div>
+              )}
+
+              {grabResult && (
+                <div
+                  style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8,
+                    background: 'var(--panel-2)',
+                    border: '1px solid var(--border)',
+                    borderRadius: 12,
+                    padding: 12,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <div style={{ fontSize: 12, fontWeight: 800, color: 'var(--text-bright)' }}>
+                      {grabResult.sourceType === 'github'
+                        ? '🐙 '
+                        : grabResult.sourceType === 'huggingface'
+                          ? '🤗 '
+                          : grabResult.sourceType === 'directory'
+                            ? '📂 '
+                            : '🌐 '}
+                      {grabResult.pageTitle} ({filteredGrabItems.length} dosya)
+                    </div>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSelectedGrabUrls(new Set(filteredGrabItems.map(i => i.url)))
+                        }
+                        style={{
+                          fontSize: 11,
+                          padding: '3px 8px',
+                          borderRadius: 6,
+                          border: '1px solid var(--border)',
+                          background: 'var(--panel-3)',
+                          color: 'var(--text)',
+                        }}
+                      >
+                        Görünürleri Seç
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedGrabUrls(new Set())}
+                        style={{
+                          fontSize: 11,
+                          padding: '3px 8px',
+                          borderRadius: 6,
+                          border: '1px solid var(--border)',
+                          background: 'var(--panel-3)',
+                          color: 'var(--text)',
+                        }}
+                      >
+                        Temizle
+                      </button>
+                    </div>
+                  </div>
+
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                    {[
+                      ['all', 'Tümü'],
+                      ['installer', 'Kurulum'],
+                      ['archive', 'Arşiv'],
+                      ['video', 'Video'],
+                      ['audio', 'Ses'],
+                      ['document', 'Belge'],
+                      ['image', 'Görsel'],
+                    ].map(([k, lbl]) => (
+                      <button
+                        key={k}
+                        type="button"
+                        onClick={() => setGrabCategory(k)}
+                        style={{
+                          padding: '3px 8px',
+                          borderRadius: 6,
+                          border: '1px solid var(--border)',
+                          background: grabCategory === k ? 'var(--accent-solid)' : 'var(--panel-3)',
+                          color: grabCategory === k ? '#fff' : 'var(--muted)',
+                          fontSize: 10.5,
+                          fontWeight: 700,
+                        }}
+                      >
+                        {lbl}
+                      </button>
+                    ))}
+                    <input
+                      type="text"
+                      value={grabSearch}
+                      onChange={e => setGrabSearch(e.target.value)}
+                      placeholder="Filtrele (ör: .exe, 64)..."
+                      style={{
+                        flex: 1,
+                        minWidth: 120,
+                        padding: '4px 8px',
+                        borderRadius: 6,
+                        border: '1px solid var(--border)',
+                        background: 'var(--panel-3)',
+                        color: 'var(--text)',
+                        fontSize: 11,
+                      }}
+                    />
+                  </div>
+
+                  <div
+                    style={{
+                      maxHeight: 200,
+                      overflowY: 'auto',
+                      border: '1px solid var(--border)',
+                      borderRadius: 8,
+                      background: 'var(--panel-3)',
+                    }}
+                  >
+                    {filteredGrabItems.length === 0 ? (
+                      <div
+                        style={{
+                          padding: 14,
+                          textAlign: 'center',
+                          fontSize: 11,
+                          color: 'var(--muted)',
+                        }}
+                      >
+                        Bu filtrede dosya yok.
+                      </div>
+                    ) : (
+                      filteredGrabItems.map(it => {
+                        const checked = selectedGrabUrls.has(it.url);
+                        return (
+                          <label
+                            key={it.url}
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: 8,
+                              padding: '6px 10px',
+                              borderBottom: '1px solid var(--border)',
+                              fontSize: 11,
+                              cursor: 'pointer',
+                            }}
+                          >
+                            <span
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                gap: 7,
+                                minWidth: 0,
+                                overflow: 'hidden',
+                              }}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={e => {
+                                  const next = new Set(selectedGrabUrls);
+                                  if (e.target.checked) next.add(it.url);
+                                  else next.delete(it.url);
+                                  setSelectedGrabUrls(next);
+                                }}
+                              />
+                              <span
+                                style={{
+                                  fontSize: 9.5,
+                                  fontWeight: 800,
+                                  padding: '1px 5px',
+                                  borderRadius: 4,
+                                  background: 'var(--panel-2)',
+                                  color: 'var(--muted)',
+                                  textTransform: 'uppercase',
+                                  flexShrink: 0,
+                                }}
+                              >
+                                {it.ext || 'file'}
+                              </span>
+                              <span
+                                style={{
+                                  overflow: 'hidden',
+                                  textOverflow: 'ellipsis',
+                                  whiteSpace: 'nowrap',
+                                }}
+                                title={it.url}
+                              >
+                                {it.name}
+                              </span>
+                            </span>
+                            <span
+                              className="tech-mono"
+                              style={{ color: 'var(--muted)', flexShrink: 0 }}
+                            >
+                              {it.size ? formatBytes(it.size) : it.category}
+                            </span>
+                          </label>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -1556,7 +1926,7 @@ export default function NewDownloadModal({
               )}
               <span>{starting ? 'Başlatılıyor...' : 'İndirmeyi Başlat'}</span>
             </button>
-          ) : (
+          ) : panelMode === 'batch' ? (
             <button
               type="button"
               onClick={handleBatchAdd}
@@ -1580,6 +1950,33 @@ export default function NewDownloadModal({
                 <Plus size={15} />
               )}
               <span>{batchAdding ? 'Ekleniyor...' : 'Kuyruğa Ekle'}</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void handleGrabEnqueue()}
+              disabled={grabAdding || selectedGrabUrls.size === 0}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 6,
+                padding: '8px 20px',
+                borderRadius: 8,
+                border: 0,
+                background: 'var(--accent-solid)',
+                color: '#fff',
+                fontSize: 12,
+                fontWeight: 700,
+              }}
+            >
+              {grabAdding ? (
+                <Loader2 size={15} style={{ animation: 'spin 1s linear infinite' }} />
+              ) : (
+                <Download size={15} />
+              )}
+              <span>
+                {grabAdding ? 'Ekleniyor...' : `Seçili ${selectedGrabUrls.size} Dosyayı İndir`}
+              </span>
             </button>
           )}
         </div>

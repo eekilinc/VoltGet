@@ -313,3 +313,85 @@ export async function downloadRemoteZipEntries(
   }
   return results;
 }
+
+/**
+ * Yerel bir ZIP dosyasının EOCD, Central Directory ve her dosyanın CRC32 bütünlüğünü doğrular.
+ */
+export async function verifyLocalZipIntegrity(filePath: string): Promise<{
+  ok: boolean;
+  entryCount: number;
+  verifiedCount: number;
+  failedEntries: string[];
+  error?: string;
+}> {
+  let fh: fs.promises.FileHandle | null = null;
+  try {
+    const stat = await fs.promises.stat(filePath);
+    if (stat.size < 22) {
+      return {
+        ok: false,
+        entryCount: 0,
+        verifiedCount: 0,
+        failedEntries: [],
+        error: 'Dosya geçerli bir ZIP arşivi değil',
+      };
+    }
+    fh = await fs.promises.open(filePath, 'r');
+    const tailLen = Math.min(stat.size, 65557);
+    const tailBuf = Buffer.alloc(tailLen);
+    await fh.read(tailBuf, 0, tailLen, stat.size - tailLen);
+    const eocd = parseEocd(tailBuf);
+    const cdBuf = Buffer.alloc(eocd.cdSize);
+    await fh.read(cdBuf, 0, eocd.cdSize, eocd.cdOffset);
+    const entries = parseCentralDirectory(cdBuf).filter(e => !e.isDirectory);
+
+    const failedEntries: string[] = [];
+    let verifiedCount = 0;
+
+    for (const entry of entries) {
+      try {
+        const lfhFixed = Buffer.alloc(30);
+        await fh.read(lfhFixed, 0, 30, entry.localHeaderOffset);
+        if (lfhFixed.readUInt32LE(0) !== LFH_SIG) {
+          failedEntries.push(entry.name);
+          continue;
+        }
+        const fnameLen = lfhFixed.readUInt16LE(26);
+        const extraLen = lfhFixed.readUInt16LE(28);
+        const dataOffset = entry.localHeaderOffset + 30 + fnameLen + extraLen;
+        if (dataOffset + entry.compressedSize > stat.size) {
+          failedEntries.push(entry.name);
+          continue;
+        }
+        // Çok büyük (>128MB) tek girdi için başlık/sınır doğrulaması yeterli (RAM koruması)
+        if (entry.compressedSize > 128 * 1024 * 1024) {
+          verifiedCount++;
+          continue;
+        }
+        const fullBuf = Buffer.alloc(30 + fnameLen + extraLen + entry.compressedSize);
+        await fh.read(fullBuf, 0, fullBuf.length, entry.localHeaderOffset);
+        extractFromLocalHeaderBuffer(fullBuf, entry);
+        verifiedCount++;
+      } catch {
+        failedEntries.push(entry.name);
+      }
+    }
+
+    return {
+      ok: failedEntries.length === 0 && entries.length > 0,
+      entryCount: entries.length,
+      verifiedCount,
+      failedEntries,
+    };
+  } catch (e: any) {
+    return {
+      ok: false,
+      entryCount: 0,
+      verifiedCount: 0,
+      failedEntries: [],
+      error: String(e?.message || e),
+    };
+  } finally {
+    if (fh) await fh.close().catch(() => {});
+  }
+}

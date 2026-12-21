@@ -63,6 +63,7 @@ export default function DownloadInspector({
   const [refreshOpen, setRefreshOpen] = useState(false);
   const [refreshUrlInput, setRefreshUrlInput] = useState('');
   const [refreshingUrl, setRefreshingUrl] = useState(false);
+  const [verifyingZip, setVerifyingZip] = useState(false);
 
   // Reset checksum & refresh state when switching between different downloads
   useEffect(() => {
@@ -992,6 +993,88 @@ export default function DownloadInspector({
             >
               <RotateCcw size={13} />
               <span>{t('retry')}</span>
+            </button>
+          )}
+
+          {(job.status === 'downloading' || job.status === 'paused') && (
+            <button
+              type="button"
+              onClick={async () => {
+                try {
+                  const res = await window.api?.previewPartialDownload?.({
+                    id: job.id,
+                    outDir: job.opts?.outDir,
+                    outPath: job.opts?.outPath,
+                    filePath: job.filePath,
+                  });
+                  if (res?.success) {
+                    toast.info('Kısmi dosya medya oynatıcıda açılıyor...');
+                  } else {
+                    toast.warning(res?.error || 'Henüz önizlenecek veri oluşmadı');
+                  }
+                } catch (e: any) {
+                  toast.error(String(e?.message || e));
+                }
+              }}
+              title="İndirme devam ederken şu ana kadar inen video/sesi oynatıcıda kontrol et"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 6,
+                padding: '6px 12px',
+                borderRadius: 6,
+                border: '1px solid var(--border)',
+                background: 'var(--panel-2)',
+                color: 'var(--text)',
+                fontSize: 11,
+                fontWeight: 600,
+              }}
+            >
+              <Play size={13} />
+              <span>Önizle</span>
+            </button>
+          )}
+
+          {job.status === 'done' && job.filePath && /\.zip$/i.test(job.filePath) && (
+            <button
+              type="button"
+              disabled={verifyingZip}
+              onClick={async () => {
+                setVerifyingZip(true);
+                try {
+                  const res = await window.api?.verifyZipIntegrity?.(job.filePath!);
+                  if (res?.ok) {
+                    toast.success(
+                      `ZIP bütünlüğü doğrulandı ✓ (${res.verifiedCount}/${res.entryCount} dosya sağlam)`
+                    );
+                  } else {
+                    toast.error(
+                      res?.error ||
+                        `Bozuk ZIP girdileri tespit edildi (${res?.failedEntries?.length || 0} dosya)`
+                    );
+                  }
+                } catch (e: any) {
+                  toast.error(String(e?.message || e));
+                } finally {
+                  setVerifyingZip(false);
+                }
+              }}
+              title="ZIP arşivinin CRC32 bütünlüğünü test et"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 6,
+                padding: '6px 12px',
+                borderRadius: 6,
+                border: '1px solid var(--badge-success-border)',
+                background: 'var(--badge-success-bg)',
+                color: 'var(--badge-success-text)',
+                fontSize: 11,
+                fontWeight: 700,
+              }}
+            >
+              <ShieldCheck size={13} />
+              <span>{verifyingZip ? 'Doğrulanıyor...' : 'Arşivi Doğrula'}</span>
             </button>
           )}
 

@@ -81,6 +81,7 @@ export interface SniffServerDeps {
   handleIncomingSniff: (data: z.infer<typeof SniffPayloadSchema>) => Promise<void>;
   handleVideoLookup?: (data: z.infer<typeof VideoLookupSchema>) => Promise<unknown>;
   handleQuickDownload?: (data: z.infer<typeof QuickDownloadSchema>) => Promise<unknown>;
+  handleGrabPage?: (data: { url: string; filterCategory?: string }) => Promise<void> | void;
   getMainWindow: () => {
     isDestroyed: () => boolean;
     webContents: { send: (channel: string, data: unknown) => void };
@@ -180,7 +181,10 @@ export function createSniffServer(deps: SniffServerDeps) {
       }
       const isJsonPost =
         req.method === 'POST' &&
-        (req.url === '/sniff' || req.url === '/video-lookup' || req.url === '/quick-download');
+        (req.url === '/sniff' ||
+          req.url === '/video-lookup' ||
+          req.url === '/quick-download' ||
+          req.url === '/grab-page');
       if (!isJsonPost) {
         res.writeHead(404).end();
         return;
@@ -200,6 +204,21 @@ export function createSniffServer(deps: SniffServerDeps) {
         if (res.writableEnded) return;
         void (async () => {
           const parsedBody = JSON.parse(Buffer.concat(chunks).toString());
+          if (req.url === '/grab-page') {
+            const payload = z
+              .object({ url: httpUrl, filterCategory: z.string().max(32).optional() })
+              .safeParse(parsedBody);
+            if (!payload.success) {
+              res.writeHead(400).end('Invalid payload');
+              return;
+            }
+            lastActivity = Date.now();
+            await deps.handleGrabPage?.(payload.data);
+            if (!res.writableEnded) {
+              res.writeHead(200, { 'Content-Type': 'application/json' }).end('{"ok":true}');
+            }
+            return;
+          }
           if (req.url === '/video-lookup') {
             if (!deps.handleVideoLookup) {
               res.writeHead(501).end('Not implemented');

@@ -127,6 +127,26 @@ export interface RemoteZipEntry {
   crc32: number;
   isDirectory: boolean;
 }
+export interface GrabbedLink {
+  url: string;
+  name: string;
+  ext: string;
+  category: 'video' | 'audio' | 'archive' | 'installer' | 'document' | 'image' | 'other';
+  size?: number;
+}
+export interface LinkGrabResult {
+  pageUrl: string;
+  pageTitle: string;
+  sourceType: 'github' | 'huggingface' | 'directory' | 'webpage';
+  items: GrabbedLink[];
+}
+export interface DownloadStats {
+  totalFiles: number;
+  totalBytes: number;
+  byCategory: Record<string, { count: number; bytes: number }>;
+  topDomains: Array<{ domain: string; count: number; bytes: number }>;
+  recentDays: Array<{ date: string; count: number; bytes: number }>;
+}
 export interface RemoteZipInspectResult {
   url: string;
   totalSize: number;
@@ -174,6 +194,24 @@ export interface DesktopApi {
     count: number;
     files: Array<{ name: string; filePath: string; size: number }>;
   }>;
+  grabLinksFromUrl(url: string): Promise<LinkGrabResult>;
+  verifyZipIntegrity(filePath: string): Promise<{
+    ok: boolean;
+    entryCount: number;
+    verifiedCount: number;
+    failedEntries: string[];
+    error?: string;
+  }>;
+  previewPartialDownload(payload: {
+    id: string;
+    outDir?: string;
+    outPath?: string;
+    filePath?: string;
+  }): Promise<{ success: boolean; path?: string; error?: string }>;
+  getDownloadStats(): Promise<DownloadStats>;
+  exportSettings(): Promise<{ canceled: boolean; filePath?: string }>;
+  importSettings(): Promise<{ canceled: boolean; config?: AppConfig }>;
+  onOpenLinkGrabber: Listen<{ url: string; filterCategory?: string }>;
   toggleMiniMode(show?: boolean): Promise<{ visible: boolean }>;
   getMiniModeState(): Promise<{ visible: boolean }>;
   pauseAllDownloads(): Promise<number>;
@@ -280,9 +318,23 @@ export interface DesktopApi {
   onSwitchToSettingsTab: Listen<unknown>;
   onExtensionStatus: Listen<ExtensionStatus>;
   onClipboardUrl: Listen<{ url: string }>;
-  checkForUpdates(): Promise<unknown>;
+  checkForUpdates(): Promise<{
+    status: string;
+    version?: string;
+    currentVersion?: string;
+    releaseUrl?: string;
+    error?: string;
+  }>;
   quitAndInstall(): Promise<boolean>;
-  onUpdateAvailable: Listen<{ version: string }>;
+  onUpdateAvailable: Listen<{ version: string; releaseUrl?: string; portable?: boolean }>;
+  onUpdateProgress: Listen<{
+    percent: number;
+    bytesPerSecond: number;
+    transferred: number;
+    total: number;
+  }>;
+  onUpdateNotAvailable: Listen<{ version: string }>;
+  onUpdateError: Listen<{ message: string }>;
   onUpdateDownloaded: Listen<{ version: string }>;
   onConfigChanged: Listen<unknown>;
   onFileConflict: Listen<{

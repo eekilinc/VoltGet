@@ -1412,6 +1412,16 @@ function registerContextMenus() {
       title: 'Bu sayfadaki medyayı VoltGet ile indir',
       contexts: ['page'],
     });
+    chrome.contextMenus.create({
+      id: 'voltget-grab-all',
+      title: 'Sayfadaki tüm dosyaları tara (Link Grabber)',
+      contexts: ['page'],
+    });
+    chrome.contextMenus.create({
+      id: 'voltget-grab-images',
+      title: 'Sayfadaki tüm görselleri VoltGet ile indir',
+      contexts: ['page'],
+    });
   });
 }
 
@@ -1429,6 +1439,33 @@ if (chrome.runtime.onStartup) {
 }
 
 chrome.contextMenus.onClicked.addListener((info, tab) => {
+  if (info.menuItemId === 'voltget-grab-all' || info.menuItemId === 'voltget-grab-images') {
+    const pageUrl = tab?.url || info.pageUrl || '';
+    if (!pageUrl || !/^https?:\/\//i.test(pageUrl)) return;
+    void (async () => {
+      try {
+        let token = (await chrome.storage.local.get('pairingToken')).pairingToken || '';
+        if (!token) token = (await tryNativeAutoPair(true)) || '';
+        if (!token) return;
+        await fetchWithTimeout(
+          `${DESKTOP_HOST}/grab-page`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: 'Bearer ' + token,
+            },
+            body: JSON.stringify({
+              url: pageUrl,
+              filterCategory: info.menuItemId === 'voltget-grab-images' ? 'image' : 'all',
+            }),
+          },
+          4000
+        );
+      } catch {}
+    })();
+    return;
+  }
   const url = info.srcUrl || info.linkUrl || info.pageUrl || tab?.url;
   if (!url) return;
   void sendToVoltGet(

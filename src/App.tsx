@@ -62,12 +62,19 @@ export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [isNewDownloadOpen, setIsNewDownloadOpen] = useState(false);
   const [newDownloadInitialUrl, setNewDownloadInitialUrl] = useState('');
+  const [newDownloadMode, setNewDownloadMode] = useState<'single' | 'batch' | 'grabber'>('single');
+  const [newDownloadGrabCat, setNewDownloadGrabCat] = useState<string>('all');
   const [isExtModalOpen, setIsExtModalOpen] = useState(false);
   const [conflictInfo, setConflictInfo] = useState<any>(null);
   const [completedInfo, setCompletedInfo] = useState<any>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [filesRefreshKey, setFilesRefreshKey] = useState(0);
   const [sniffCount, setSniffCount] = useState(0);
+  const [updateBanner, setUpdateBanner] = useState<{
+    state: 'downloaded' | 'portable';
+    version: string;
+    releaseUrl?: string;
+  } | null>(null);
   const bumpFiles = () => setFilesRefreshKey(k => k + 1);
 
   const hasApi = typeof window !== 'undefined' && !!window.api;
@@ -118,6 +125,28 @@ export default function App() {
       window.api.onSwitchToSettingsTab(() => setTab('settings')),
       window.api.onFileConflict((d: any) => {
         if (d?.conflictId) setConflictInfo(d);
+      }),
+      window.api.onOpenLinkGrabber?.((d: any) => {
+        if (d?.url) {
+          setNewDownloadInitialUrl(d.url);
+          setNewDownloadMode('grabber');
+          setNewDownloadGrabCat(d.filterCategory || 'all');
+          setIsNewDownloadOpen(true);
+        }
+      }),
+      window.api.onUpdateAvailable?.((info: any) => {
+        if (info?.portable && info?.version) {
+          setUpdateBanner({
+            state: 'portable',
+            version: info.version,
+            releaseUrl: info.releaseUrl,
+          });
+        }
+      }),
+      window.api.onUpdateDownloaded?.((info: any) => {
+        if (info?.version) {
+          setUpdateBanner({ state: 'downloaded', version: info.version });
+        }
       }),
       window.api.onDone((d: any) => {
         if (d?.code === 0 && d?.filePath) {
@@ -1089,6 +1118,83 @@ export default function App() {
           </div>
         </header>
 
+        {updateBanner && (
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              padding: '8px 16px',
+              background: 'color-mix(in srgb, var(--accent-solid) 14%, var(--panel))',
+              borderBottom: '1px solid var(--accent-solid)',
+              fontSize: 12,
+              fontWeight: 700,
+              color: 'var(--text-bright)',
+              flexShrink: 0,
+            }}
+          >
+            <span>
+              {updateBanner.state === 'downloaded'
+                ? `🚀 VoltGet v${updateBanner.version} indirildi ve kuruluma hazır!`
+                : `🆕 VoltGet v${updateBanner.version} yeni sürümü yayınlandı!`}
+            </span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              {updateBanner.state === 'downloaded' ? (
+                <button
+                  type="button"
+                  onClick={() => window.api?.quitAndInstall?.()}
+                  className="brand-gradient"
+                  style={{
+                    color: '#fff',
+                    border: 0,
+                    padding: '5px 12px',
+                    borderRadius: 8,
+                    fontSize: 11,
+                    fontWeight: 800,
+                    cursor: 'pointer',
+                  }}
+                >
+                  ↺ Yeniden Başlat ve Kur
+                </button>
+              ) : (
+                updateBanner.releaseUrl && (
+                  <button
+                    type="button"
+                    onClick={() => window.api?.openExternal?.(updateBanner.releaseUrl!)}
+                    className="brand-gradient"
+                    style={{
+                      color: '#fff',
+                      border: 0,
+                      padding: '5px 12px',
+                      borderRadius: 8,
+                      fontSize: 11,
+                      fontWeight: 800,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    ⬇️ Sürümü İndir
+                  </button>
+                )
+              )}
+              <button
+                type="button"
+                onClick={() => setUpdateBanner(null)}
+                title="Kapat"
+                style={{
+                  background: 'transparent',
+                  border: 0,
+                  color: 'var(--muted)',
+                  cursor: 'pointer',
+                  display: 'flex',
+                }}
+              >
+                <X size={14} />
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* ANA İÇERİK ALANI */}
         <div style={{ flex: 1, overflow: 'hidden', display: 'flex', background: 'var(--bg)' }}>
           {tab === 'downloads' && (
@@ -1194,9 +1300,15 @@ export default function App() {
       {/* YENİ İNDİRME MODALI (VoltGet New Download Dialog) */}
       <NewDownloadModal
         isOpen={isNewDownloadOpen}
-        onClose={() => setIsNewDownloadOpen(false)}
+        onClose={() => {
+          setIsNewDownloadOpen(false);
+          setNewDownloadMode('single');
+          setNewDownloadGrabCat('all');
+        }}
         outDir={outDir}
         initialUrl={newDownloadInitialUrl}
+        initialMode={newDownloadMode}
+        initialGrabCategory={newDownloadGrabCat}
         onStartDownload={handleStartDownload}
       />
 

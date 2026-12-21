@@ -10,6 +10,7 @@ import {
   downloadRemoteZipEntries,
   inspectRemoteZip,
   resolveSafeZipOutPath,
+  verifyLocalZipIntegrity,
 } from './remoteZip.js';
 
 function buildZipBuffer(
@@ -152,5 +153,28 @@ describe('remoteZip', () => {
     const out = resolveSafeZipOutPath('C:\\Downloads', '../../evil/file.txt');
     expect(out.startsWith(path.resolve('C:\\Downloads'))).toBe(true);
     expect(out.endsWith(path.join('evil', 'file.txt'))).toBe(true);
+  });
+
+  it('verifies local ZIP archive CRC32 integrity and detects corruption', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vg-lzip-'));
+    cleanups.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+    const validBuf = buildZipBuffer([
+      { name: 'hello.txt', content: Buffer.from('VoltGet integrity OK', 'utf8'), deflate: true },
+    ]);
+    const validPath = path.join(tmpDir, 'ok.zip');
+    fs.writeFileSync(validPath, validBuf);
+    const okRes = await verifyLocalZipIntegrity(validPath);
+    expect(okRes.ok).toBe(true);
+    expect(okRes.verifiedCount).toBe(1);
+
+    // Corrupt a payload byte inside the ZIP
+    const badBuf = Buffer.from(validBuf);
+    badBuf[40] ^= 0xff;
+    const badPath = path.join(tmpDir, 'bad.zip');
+    fs.writeFileSync(badPath, badBuf);
+    const badRes = await verifyLocalZipIntegrity(badPath);
+    expect(badRes.ok).toBe(false);
+    expect(badRes.failedEntries).toContain('hello.txt');
   });
 });
