@@ -1,4 +1,4 @@
-// VoltGet - Pro Video Yakalama, Canlı Kalite Seçici ve Akıllı Medya Algılayıcı
+// VoltGet - MDM-Kalitesinde Pro Video Yakalama Çubuğu, Canlı Kalite Menüsü ve Medya Algılayıcı
 (function () {
   'use strict';
 
@@ -18,11 +18,12 @@
   let overlayEnabled = true;
   let siteDismissed = false;
   let hideInFullscreen = false;
-  let preferredCorner = 'top-right'; // top-right | top-left | bottom-right | bottom-left
+  // Konumlar: top-right | top-left | bottom-right | bottom-left | outside-top-right | outside-top-left
+  let preferredCorner = 'top-right';
   let lastReportedMediaUrl = '';
   const reportedMedia = new Set();
   const activeVideoOverlays = new Map(); // mediaEl -> { host, updatePosition, destroy }
-  const lookupCache = new Map(); // url -> { state, data, at }
+  const lookupCache = new Map(); // url -> { state, data, reason?, at }
 
   function cleanDomain(u) {
     try {
@@ -30,6 +31,32 @@
     } catch {
       return '';
     }
+  }
+
+  function detectDarkScheme() {
+    try {
+      const bg = getComputedStyle(document.body || document.documentElement).backgroundColor;
+      const m = bg && bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?/);
+      if (m) {
+        const alpha = m[4] === undefined ? 1 : parseFloat(m[4]);
+        if (alpha > 0.2) {
+          const lum = 0.2126 * Number(m[1]) + 0.7152 * Number(m[2]) + 0.0722 * Number(m[3]);
+          return lum < 128;
+        }
+      }
+      if (document.documentElement.hasAttribute('dark')) return true;
+      return window.matchMedia?.('(prefers-color-scheme: dark)')?.matches ?? true;
+    } catch {
+      return true;
+    }
+  }
+
+  function escapeHtml(s) {
+    return String(s || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
   }
 
   function formatBytes(bytes) {
@@ -193,7 +220,6 @@
 
   // ---- Akıllı Tek Video URL Çözücü (YouTube, X, Instagram, TikTok, Reddit, Facebook, LinkedIn + JSON-LD/OG) ----
   function extractPageMetadataVideo() {
-    // 1. JSON-LD VideoObject
     try {
       const scripts = document.querySelectorAll('script[type="application/ld+json"]');
       for (const s of scripts) {
@@ -215,7 +241,6 @@
         } catch {}
       }
     } catch {}
-    // 2. OpenGraph / Twitter Player meta
     try {
       const selectors = [
         'meta[property="og:video:secure_url"]',
@@ -280,7 +305,6 @@
       const url = new URL(location.href);
       const host = cleanDomain(location.href);
 
-      // 1. YouTube & Shorts & Live & Feed Cards & Playlist Detection
       if (host === 'youtu.be') {
         const id = url.pathname.split('/')[1];
         const w = watch(id);
@@ -308,7 +332,6 @@
             watch(document.querySelector('#movie_player')?.getAttribute('video-id'));
           if (own) return { url: own, isResolved: true, playlistUrl };
         }
-        // Ana sayfa / arama / kanal / oynatma listesi önizleme kartından tekil video URL'si çıkar
         const cardUrl = walkCardForPattern(
           mediaEl,
           /(?:youtube\.com\/(?:watch\?.*v=|shorts\/)|youtu\.be\/)/i,
@@ -326,7 +349,6 @@
         if (cardUrl) return { url: cardUrl, isResolved: true, playlistUrl };
       }
 
-      // 2. X / Twitter akışı
       if (host === 'x.com' || host === 'twitter.com') {
         if (/\/status\/\d+/.test(url.pathname)) {
           return { url: `${url.origin}${url.pathname}`, isResolved: true, playlistUrl: null };
@@ -338,7 +360,6 @@
         if (postUrl) return { url: postUrl, isResolved: true, playlistUrl: null };
       }
 
-      // 3. Reddit akışı
       if (host === 'reddit.com' || host.endsWith('.reddit.com')) {
         if (/\/comments\/[a-z0-9]+/i.test(url.pathname)) {
           return { url: `${url.origin}${url.pathname}`, isResolved: true, playlistUrl: null };
@@ -350,7 +371,6 @@
         if (postUrl) return { url: postUrl, isResolved: true, playlistUrl: null };
       }
 
-      // 4. Instagram akışı
       if (host === 'instagram.com') {
         if (/^\/(?:p|reel|reels|tv)\/[a-zA-Z0-9_-]+/.test(url.pathname)) {
           return { url: `${url.origin}${url.pathname}`, isResolved: true, playlistUrl: null };
@@ -366,7 +386,6 @@
         if (postUrl) return { url: postUrl, isResolved: true, playlistUrl: null };
       }
 
-      // 5. TikTok akışı
       if (host === 'tiktok.com') {
         if (/\/video\/\d+/.test(url.pathname)) {
           return { url: `${url.origin}${url.pathname}`, isResolved: true, playlistUrl: null };
@@ -378,7 +397,6 @@
         if (postUrl) return { url: postUrl, isResolved: true, playlistUrl: null };
       }
 
-      // 6. Facebook akışı
       if (host === 'facebook.com' || host === 'fb.watch') {
         if (/\/(?:reel|videos|watch)\//i.test(url.pathname)) {
           return { url: location.href, isResolved: true, playlistUrl: null };
@@ -390,17 +408,14 @@
         if (postUrl) return { url: postUrl, isResolved: true, playlistUrl: null };
       }
 
-      // 7. Vimeo / Dailymotion
       if (host === 'vimeo.com' || host === 'dailymotion.com') {
         return { url: location.href, isResolved: true, playlistUrl: null };
       }
 
-      // 8. Başka bir sitede gömülü YouTube oynatıcısı
       const embeddedYt = resolveEmbeddedYouTube(mediaEl);
       if (embeddedYt) return { url: embeddedYt, isResolved: true, playlistUrl: null };
     } catch {}
 
-    // 9. Doğrudan <video>/<audio> src veya <source>
     const src = mediaEl.currentSrc || mediaEl.src;
     if (src && !src.startsWith('blob:') && !src.startsWith('data:')) {
       return { url: src, isResolved: false, playlistUrl: null };
@@ -413,16 +428,13 @@
       }
     }
 
-    // 10. Önce yakalanmış gerçek medya akışı varsa onu tercih et (HTML iframe sayfası yerine!)
     if (lastReportedMediaUrl) {
       return { url: lastReportedMediaUrl, isResolved: false, playlistUrl: null };
     }
 
-    // 11. Sayfa JSON-LD / OpenGraph video meta fallback
     const metaVideo = extractPageMetadataVideo();
     if (metaVideo) return { url: metaVideo, isResolved: false, playlistUrl: null };
 
-    // 12. Son çare: Bilinen embed iframe'leri
     try {
       const iframes = document.querySelectorAll('iframe');
       for (let j = 0; j < iframes.length; j++) {
@@ -454,193 +466,371 @@
     return false;
   }
 
+  // ---- MDM-İlhamlı Zarif Light/Dark Shadow DOM Stilleri ----
   const SHADOW_STYLES = `
     :host { all: initial; }
-    * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
-    .vg-wrap { position: relative; display: inline-block; user-select: none; }
-    .vg-bar {
-      display: inline-flex;
-      align-items: center;
-      background: rgba(11, 15, 26, 0.94);
-      border: 1px solid rgba(59, 130, 246, 0.6);
-      color: #f8fafc;
-      border-radius: 10px;
-      font-size: 12px;
-      font-weight: 700;
-      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.58), 0 0 0 1px rgba(255, 255, 255, 0.08);
-      backdrop-filter: blur(12px);
-      overflow: hidden;
+    * { box-sizing: border-box; }
+    .vg-root {
+      --go: #2563eb;
+      --go-hi: #1d4ed8;
+      --go-ink: #ffffff;
+      --accent: #2563eb;
+      --ok: #15803d;
+      --warn: #b45309;
+      --err: #dc2626;
+      --bg: #fcfcfb;
+      --bg2: #eef1f6;
+      --bd: #cbd5e1;
+      --edge: #78818f;
+      --tx: #0f172a;
+      --tx2: #64748b;
+      --hov: rgba(37, 99, 235, 0.12);
+      --sh: 0 2px 5px rgba(15, 23, 42, 0.18), 0 10px 24px rgba(15, 23, 42, 0.22);
+      --font: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
+      position: relative;
+      display: inline-block;
+      font-family: var(--font);
+      user-select: none;
+      -webkit-user-select: none;
     }
-    .vg-bar.drm { border-color: rgba(245, 158, 11, 0.65); }
-    .vg-grip {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      padding: 6px 5px 6px 7px;
-      cursor: grab;
-      color: #64748b;
-      transition: color 0.14s ease;
+    .vg-root.dark {
+      --go: #2563eb;
+      --go-hi: #3b82f6;
+      --go-ink: #ffffff;
+      --accent: #60a5fa;
+      --ok: #4ade80;
+      --warn: #fbbf24;
+      --err: #fca5a5;
+      --bg: #0c1a33;
+      --bg2: #081226;
+      --bd: #25385c;
+      --edge: #5d739e;
+      --tx: #f1f5f9;
+      --tx2: #9fb0cc;
+      --hov: rgba(59, 130, 246, 0.22);
+      --sh: 0 3px 8px rgba(0, 0, 0, 0.48), 0 14px 30px rgba(0, 0, 0, 0.52);
     }
-    .vg-grip:hover { color: #cbd5e1; }
-    .vg-grip:active { cursor: grabbing; }
-    .vg-btn {
+
+    /* Yükseltilmiş kompakt MDM-tarzı ana çubuk (32px yükseklik) */
+    .vg-pill {
       display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      padding: 6px 9px 6px 4px;
-      cursor: pointer;
-      border: 0;
-      background: transparent;
-      color: inherit;
-      font: inherit;
+      align-items: stretch;
+      gap: 3px;
+      height: 32px;
+      padding: 2px;
+      background: linear-gradient(180deg, var(--bg), var(--bg2));
+      border: 1px solid var(--edge);
+      border-radius: 7px;
+      box-shadow: var(--sh);
+      color: var(--tx);
+      font: 600 12px/1 var(--font);
       white-space: nowrap;
-      transition: background 0.14s ease;
+      opacity: 0;
+      transform: translateY(-3px);
+      transition: opacity 0.16s ease-out, transform 0.16s ease-out, box-shadow 0.16s ease;
     }
-    .vg-btn:hover { background: rgba(37, 99, 235, 0.25); }
-    .vg-logo {
+    .vg-pill.shown { opacity: 1; transform: none; }
+    .vg-pill.shown.faint { opacity: 0.34; transition-duration: 0.38s; }
+    .vg-pill.shown.faint:hover, .vg-pill.shown.faint:focus-within { opacity: 1; transition-duration: 0.1s; }
+    .vg-pill.dragging {
+      cursor: grabbing;
+      transition: none;
+      transform: scale(1.02);
+      box-shadow: 0 6px 14px rgba(0, 0, 0, 0.35), 0 18px 36px rgba(0, 0, 0, 0.4);
+    }
+    .vg-pill.drm { border-color: var(--warn); }
+
+    button {
+      all: unset;
+      box-sizing: border-box;
       display: inline-flex;
       align-items: center;
-      justify-content: center;
-      width: 18px;
-      height: 18px;
-      border-radius: 5px;
-      background: linear-gradient(135deg, #2563eb, #0284c7);
-      color: #fff;
-      flex-shrink: 0;
+      color: inherit;
+      cursor: pointer;
+      font: inherit;
     }
-    .vg-pill-badge {
+
+    /* 6 noktalı sürükleme tutamacı */
+    .vg-grip {
+      display: grid;
+      flex: 0 0 14px;
+      place-content: center;
+      grid-template-columns: repeat(2, 2.2px);
+      gap: 2.2px;
+      border-radius: 4px;
+      cursor: grab;
+      touch-action: none;
+      color: var(--tx2);
+    }
+    .vg-grip i { display: block; width: 2.2px; height: 2.2px; border-radius: 50%; background: currentColor; opacity: 0.7; }
+    .vg-grip:hover { background: var(--hov); color: var(--tx); }
+    .vg-grip:active { cursor: grabbing; }
+
+    /* Ana mavi indirme butonu */
+    .vg-go {
+      gap: 6px;
+      padding: 0 9px 0 7px;
+      border-radius: 4px;
+      background: var(--go);
+      color: var(--go-ink);
+      font-weight: 700;
+      box-shadow: inset 0 -1px 0 rgba(0, 0, 0, 0.18);
+      transition: background 0.12s ease;
+    }
+    .vg-go:hover { background: var(--go-hi); }
+    .vg-pill.drm .vg-go { background: transparent; color: var(--warn); box-shadow: none; cursor: default; }
+    .vg-pill[data-state="sent"] .vg-go { background: #16a34a; color: #fff; }
+    .vg-pill[data-state="err"] .vg-go { background: #dc2626; color: #fff; }
+    .vg-pill[data-state="warn"] .vg-go { background: #d97706; color: #fff; }
+
+    /* Kalite rozeti (1080p / 4K / CANLI) */
+    .vg-chip {
       font-size: 10px;
       font-weight: 800;
       padding: 2px 5px;
-      border-radius: 5px;
-      background: rgba(56, 189, 248, 0.18);
-      color: #7dd3fc;
-      border: 1px solid rgba(56, 189, 248, 0.35);
+      border-radius: 4px;
+      background: rgba(255, 255, 255, 0.22);
+      color: #fff;
+      letter-spacing: 0.02em;
     }
-    .vg-pill-badge.live {
-      background: rgba(239, 68, 68, 0.22);
-      color: #fca5a5;
-      border-color: rgba(239, 68, 68, 0.45);
-    }
-    .vg-caret, .vg-close {
-      display: inline-flex;
-      align-items: center;
+    .vg-chip.live { background: #ef4444; color: #fff; }
+
+    /* Sağdaki ayrı kare açılır menü ve kapat butonları */
+    .vg-more, .vg-x {
+      width: 24px;
       justify-content: center;
-      padding: 6px 7px;
-      cursor: pointer;
-      border: 0;
-      border-left: 1px solid rgba(255, 255, 255, 0.11);
-      background: transparent;
-      color: #cbd5e1;
-      transition: background 0.14s ease, color 0.14s ease;
+      flex: none;
+      color: var(--tx2);
+      border: 1px solid var(--bd);
+      border-radius: 4px;
+      background: var(--bg);
+      transition: background 0.12s ease, color 0.12s ease;
     }
-    .vg-caret:hover { background: rgba(37, 99, 235, 0.28); color: #fff; }
-    .vg-close:hover { background: rgba(239, 68, 68, 0.25); color: #fca5a5; }
+    .vg-more:hover, .vg-more[aria-expanded="true"] { background: var(--hov); color: var(--tx); }
+    .vg-more svg { transition: transform 0.16s ease; }
+    .vg-more[aria-expanded="true"] svg { transform: rotate(180deg); }
+    .vg-x:hover { background: rgba(239, 68, 68, 0.18); color: var(--err); border-color: rgba(239, 68, 68, 0.4); }
+
+    /* Küçük videolarda kompakt mod */
+    .vg-pill.compact .vg-label, .vg-pill.compact .vg-chip { display: none; }
+    .vg-pill.compact .vg-go { padding: 0 7px; }
+
+    /* Hover ipucu (MDM tarzı) */
+    .vg-tip {
+      position: absolute;
+      top: calc(100% + 5px);
+      right: 0;
+      max-width: 280px;
+      width: max-content;
+      padding: 6px 9px;
+      border-radius: 6px;
+      pointer-events: none;
+      background: var(--bg);
+      color: var(--tx);
+      border: 1px solid var(--edge);
+      box-shadow: var(--sh);
+      font: 400 11px/1.4 var(--font);
+      white-space: normal;
+      opacity: 0;
+      transform: translateY(-2px);
+      transition: opacity 0.14s ease, transform 0.14s ease;
+      z-index: 2;
+    }
+    .vg-tip.on { opacity: 1; transform: none; }
+    .vg-tip.align-left { right: auto; left: 0; }
+    .vg-tip strong { display: block; font-weight: 700; }
+    .vg-tip span { display: block; color: var(--tx2); font-size: 10.5px; }
+
+    /* Zengin MDM-tarzı açılır menü (318px) */
     .vg-menu {
       display: none;
       position: absolute;
       top: calc(100% + 6px);
       right: 0;
-      width: 280px;
-      max-height: 390px;
-      background: rgba(11, 15, 26, 0.98);
-      border: 1px solid rgba(59, 130, 246, 0.45);
-      border-radius: 12px;
-      box-shadow: 0 20px 44px rgba(0, 0, 0, 0.82);
-      backdrop-filter: blur(18px);
-      padding: 8px;
+      width: 318px;
+      max-width: calc(100vw - 16px);
+      padding: 6px;
+      border-radius: 10px;
+      background: var(--bg);
+      color: var(--tx);
+      border: 1px solid var(--edge);
+      box-shadow: var(--sh);
+      font: 400 12px/1.25 var(--font);
       flex-direction: column;
-      gap: 6px;
+      gap: 4px;
+      z-index: 5;
     }
     .vg-menu.open { display: flex; }
     .vg-menu.align-left { right: auto; left: 0; }
     .vg-menu.align-top { top: auto; bottom: calc(100% + 6px); }
+
+    /* Menü başlığı (Logo + Video başlığı + Süre/Domain) */
+    .vg-mh {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      padding: 5px 7px 6px;
+    }
+    .vg-mh-icon {
+      width: 26px;
+      height: 26px;
+      border-radius: 7px;
+      background: linear-gradient(135deg, #2563eb, #0284c7);
+      color: #fff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex: none;
+    }
+    .vg-mh-text { min-width: 0; flex: 1; }
+    .vg-mh-title {
+      font-weight: 700;
+      font-size: 12px;
+      color: var(--tx);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .vg-mh-sub {
+      font-size: 10.5px;
+      color: var(--tx2);
+      margin-top: 2px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .vg-hr { height: 1px; background: var(--bd); margin: 3px 2px; }
+
+    /* Sekme çubuğu (Video / Ses / Sessiz / Altyazı) */
     .vg-tabs {
       display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      gap: 4px;
-      background: rgba(255, 255, 255, 0.05);
+      grid-template-columns: repeat(4, 1fr);
+      gap: 3px;
+      background: var(--bg2);
       padding: 3px;
-      border-radius: 8px;
+      border-radius: 7px;
+      border: 1px solid var(--bd);
     }
     .vg-tab {
-      border: 0;
-      background: transparent;
-      color: #94a3b8;
+      justify-content: center;
+      padding: 5px 4px;
+      border-radius: 5px;
       font-size: 11px;
       font-weight: 700;
-      padding: 5px 4px;
-      border-radius: 6px;
-      cursor: pointer;
+      color: var(--tx2);
+      transition: background 0.12s ease, color 0.12s ease;
     }
-    .vg-tab.active { background: #2563eb; color: #fff; }
-    .vg-list {
+    .vg-tab:hover { color: var(--tx); }
+    .vg-tab.active { background: var(--go); color: #fff; }
+
+    /* Kalite satırları */
+    .vg-rows {
       display: flex;
       flex-direction: column;
-      gap: 3px;
-      max-height: 185px;
+      gap: 2px;
+      max-height: min(230px, 40vh);
       overflow-y: auto;
-      padding-right: 2px;
+      overscroll-behavior: contain;
+      scrollbar-width: thin;
+      scrollbar-color: var(--bd) transparent;
     }
-    .vg-list::-webkit-scrollbar { width: 5px; }
-    .vg-list::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.35); border-radius: 99px; }
+    .vg-rows::-webkit-scrollbar { width: 6px; }
+    .vg-rows::-webkit-scrollbar-thumb { background: var(--bd); border-radius: 99px; }
+
     .vg-row {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 8px;
-      padding: 7px 9px;
-      border-radius: 8px;
-      border: 1px solid transparent;
-      background: rgba(255, 255, 255, 0.03);
-      color: #f1f5f9;
+      width: 100%;
+      min-height: 30px;
+      padding: 5px 8px;
+      border-radius: 6px;
       font-size: 12px;
       font-weight: 600;
-      cursor: pointer;
-      width: 100%;
-      text-align: left;
-      transition: background 0.12s ease, border-color 0.12s ease;
+      color: var(--tx);
+      transition: background 0.1s ease;
     }
-    .vg-row:hover { background: rgba(37, 99, 235, 0.24); border-color: rgba(59, 130, 246, 0.45); }
-    .vg-row-meta { font-size: 10px; color: #94a3b8; font-weight: 600; white-space: nowrap; }
+    .vg-row:hover { background: var(--hov); }
+    .vg-row-l { display: flex; align-items: center; gap: 7px; min-width: 0; overflow: hidden; }
+    .vg-row-l span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .vg-ext {
+      font-size: 9.5px;
+      font-weight: 800;
+      padding: 2px 5px;
+      border-radius: 4px;
+      background: var(--bg2);
+      border: 1px solid var(--bd);
+      color: var(--tx2);
+      text-transform: uppercase;
+      flex: none;
+    }
+    .vg-row-r {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+      color: var(--tx2);
+      font-variant-numeric: tabular-nums;
+      flex: none;
+    }
+    .vg-row-dl { opacity: 0; color: var(--accent); transition: opacity 0.1s ease; }
+    .vg-row:hover .vg-row-dl { opacity: 1; }
+
+    /* Alt eylem satırları */
     .vg-item {
       display: flex;
       align-items: center;
       gap: 8px;
-      padding: 7px 9px;
-      border-radius: 8px;
-      border: 0;
-      background: transparent;
-      color: #e2e8f0;
+      width: 100%;
+      height: 29px;
+      padding: 0 8px;
+      border-radius: 6px;
       font-size: 11.5px;
       font-weight: 600;
-      cursor: pointer;
-      text-align: left;
-      width: 100%;
-      transition: background 0.12s ease;
+      color: var(--tx);
+      transition: background 0.1s ease;
     }
-    .vg-item:hover { background: rgba(37, 99, 235, 0.22); }
-    .vg-item.accent { color: #38bdf8; }
-    .vg-item.danger { color: #fca5a5; }
-    .vg-item.danger:hover { background: rgba(239, 68, 68, 0.18); }
-    .vg-sep { height: 1px; background: rgba(255, 255, 255, 0.09); margin: 2px 2px; }
+    .vg-item:hover { background: var(--hov); }
+    .vg-item.accent { color: var(--accent); }
+    .vg-item.danger { color: var(--err); }
+    .vg-item.danger:hover { background: rgba(239, 68, 68, 0.14); }
+    .vg-item-row { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
+
     .vg-status {
-      font-size: 11px;
-      color: #94a3b8;
-      padding: 10px 8px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 14px 10px;
+      font-size: 11.5px;
+      color: var(--tx2);
       text-align: center;
+      white-space: normal;
     }
+    .vg-spin {
+      width: 14px;
+      height: 14px;
+      border-radius: 50%;
+      border: 2px solid var(--bd);
+      border-top-color: var(--accent);
+      animation: vgspin 0.7s linear infinite;
+      flex: none;
+    }
+    @keyframes vgspin { to { transform: rotate(360deg); } }
   `;
 
-  const ICON_BOLT = `<svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>`;
-  const ICON_LOCK = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#f59e0b" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>`;
-  const ICON_GRIP = `<svg width="10" height="12" viewBox="0 0 10 14" fill="currentColor"><circle cx="2.5" cy="2.5" r="1.2"/><circle cx="7.5" cy="2.5" r="1.2"/><circle cx="2.5" cy="7" r="1.2"/><circle cx="7.5" cy="7" r="1.2"/><circle cx="2.5" cy="11.5" r="1.2"/><circle cx="7.5" cy="11.5" r="1.2"/></svg>`;
-  const ICON_CHEVRON = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`;
-  const ICON_X = `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`;
-  const ICON_SCISSORS = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><line x1="20" y1="4" x2="8.12" y2="15.88"/><line x1="14.47" y1="14.48" x2="20" y2="20"/></svg>`;
-  const ICON_SLIDERS = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/></svg>`;
-  const ICON_LIST = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#c084fc" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>`;
-  const ICON_EYE_OFF = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#fca5a5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" y1="2" x2="22" y2="22"/></svg>`;
+  const ICON_BOLT = `<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>`;
+  const ICON_LOCK = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>`;
+  const ICON_CHEVRON = `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`;
+  const ICON_X = `<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`;
+  const ICON_DL = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>`;
+  const ICON_SCISSORS = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><line x1="20" y1="4" x2="8.12" y2="15.88"/><line x1="14.47" y1="14.48" x2="20" y2="20"/></svg>`;
+  const ICON_SLIDERS = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/></svg>`;
+  const ICON_LIST = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>`;
+  const ICON_RESET = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>`;
+  const ICON_EYE_OFF = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" y1="2" x2="22" y2="22"/></svg>`;
 
   function createMediaOverlay(mediaEl) {
     if (!overlayEnabled || activeVideoOverlays.has(mediaEl)) return;
@@ -658,7 +848,7 @@
     }
 
     const rect = mediaEl.getBoundingClientRect();
-    if (!isYouTube && !isAudioTag && (rect.width < 220 || rect.height < 130)) return;
+    if (!isYouTube && !isAudioTag && (rect.width < 200 || rect.height < 120)) return;
     if (isAudioTag && (rect.width < 120 || rect.height < 24)) return;
 
     const onEncrypted = () => {
@@ -669,95 +859,117 @@
 
     const host = document.createElement('div');
     host.className = 'voltget-video-host';
-    host.style.cssText = [
-      'position: absolute',
-      'z-index: 2147483640',
-      'pointer-events: auto',
-      'opacity: 0',
-      'transition: opacity 0.2s ease, transform 0.16s ease',
-      'transform: translateY(-4px)',
-    ].join(';');
+    host.style.cssText = 'position:absolute;z-index:2147483640;pointer-events:auto;';
 
     const shadow = host.attachShadow({ mode: 'closed' });
+    const dark = detectDarkScheme();
     shadow.innerHTML = `
       <style>${SHADOW_STYLES}</style>
-      <div class="vg-wrap">
-        <div class="vg-bar">
-          <span class="vg-grip" title="Köşeye sürükle">${ICON_GRIP}</span>
-          <button type="button" class="vg-btn vg-direct">
-            <span class="vg-logo">${ICON_BOLT}</span>
+      <div class="vg-root ${dark ? 'dark' : ''}">
+        <div class="vg-pill">
+          <span class="vg-grip" title="Sürükleyerek köşeye veya kenara yerleştir"><i></i><i></i><i></i><i></i><i></i><i></i></span>
+          <button type="button" class="vg-go">
+            <span class="vg-ico">${ICON_BOLT}</span>
             <span class="vg-label">${isAudioTag ? 'Sesi İndir' : 'İndir'}</span>
-            <span class="vg-pill-badge" style="display:none"></span>
+            <span class="vg-chip" style="display:none"></span>
           </button>
-          <button type="button" class="vg-caret" title="Kalite ve seçenekler">${ICON_CHEVRON}</button>
-          <button type="button" class="vg-close" title="Gizle">${ICON_X}</button>
+          <button type="button" class="vg-more" aria-expanded="false" title="Kaliteler ve seçenekler">${ICON_CHEVRON}</button>
+          <button type="button" class="vg-x" title="Bu videoda gizle">${ICON_X}</button>
         </div>
-        <div class="vg-menu">
+        <div class="vg-tip">
+          <strong class="vg-tip-what">VoltGet ile tek tıkla indir</strong>
+          <span class="vg-tip-how">Ok ile kalite seç • Tutamaçtan sürükle</span>
+        </div>
+        <div class="vg-menu" role="menu">
+          <div class="vg-mh">
+            <div class="vg-mh-icon">${ICON_BOLT}</div>
+            <div class="vg-mh-text">
+              <div class="vg-mh-title">${escapeHtml(document.title || 'Video')}</div>
+              <div class="vg-mh-sub">${escapeHtml(cleanDomain(location.href) || 'Medya akışı')}</div>
+            </div>
+          </div>
+          <div class="vg-hr"></div>
           <div class="vg-tabs">
             <button type="button" class="vg-tab active" data-tab="video">Video</button>
             <button type="button" class="vg-tab" data-tab="audio">Ses</button>
+            <button type="button" class="vg-tab" data-tab="silent">Sessiz</button>
             <button type="button" class="vg-tab" data-tab="sub">Altyazı</button>
           </div>
-          <div class="vg-list"></div>
-          <div class="vg-sep"></div>
-          <button type="button" class="vg-item" data-action="clip-here">${ICON_SCISSORS}<span class="vg-clip-text">Buradan kesit indir</span></button>
+          <div class="vg-rows"></div>
+          <div class="vg-hr"></div>
+          <button type="button" class="vg-item" data-action="clip-here">${ICON_SCISSORS}<span class="vg-clip-text">Bu konumdan kesit indir</span></button>
           <button type="button" class="vg-item" data-action="playlist" style="display:none">${ICON_LIST}<span>Tüm oynatma listesini indir</span></button>
-          <button type="button" class="vg-item accent" data-action="dialog">${ICON_SLIDERS}<span>Detaylı pencereyi aç...</span></button>
-          <div class="vg-sep"></div>
-          <button type="button" class="vg-item" data-action="toggle-fs"><span class="vg-fs-text">Tam ekranda gizle</span></button>
+          <button type="button" class="vg-item accent" data-action="dialog">${ICON_SLIDERS}<span>Detaylı indirme penceresini aç...</span></button>
+          <div class="vg-hr"></div>
+          <div class="vg-item-row">
+            <button type="button" class="vg-item" data-action="reset-pos">${ICON_RESET}<span>Köşeye sıfırla</span></button>
+            <button type="button" class="vg-item" data-action="toggle-fs"><span class="vg-fs-text">Tam ekranda gizle</span></button>
+          </div>
           <button type="button" class="vg-item danger" data-action="exclude-site">${ICON_EYE_OFF}<span>Bu sitede gösterme</span></button>
         </div>
       </div>
     `;
 
-    const barEl = shadow.querySelector('.vg-bar');
+    const rootEl = shadow.querySelector('.vg-root');
+    const pillEl = shadow.querySelector('.vg-pill');
     const gripEl = shadow.querySelector('.vg-grip');
-    const directBtn = shadow.querySelector('.vg-direct');
-    const logoEl = shadow.querySelector('.vg-logo');
+    const goBtn = shadow.querySelector('.vg-go');
+    const icoEl = shadow.querySelector('.vg-ico');
     const labelEl = shadow.querySelector('.vg-label');
-    const badgeEl = shadow.querySelector('.vg-pill-badge');
-    const caretBtn = shadow.querySelector('.vg-caret');
-    const closeBtn = shadow.querySelector('.vg-close');
-    const menu = shadow.querySelector('.vg-menu');
-    const listEl = shadow.querySelector('.vg-list');
+    const chipEl = shadow.querySelector('.vg-chip');
+    const moreBtn = shadow.querySelector('.vg-more');
+    const xBtn = shadow.querySelector('.vg-x');
+    const tipEl = shadow.querySelector('.vg-tip');
+    const tipWhat = shadow.querySelector('.vg-tip-what');
+    const menuEl = shadow.querySelector('.vg-menu');
+    const mhTitle = shadow.querySelector('.vg-mh-title');
+    const mhSub = shadow.querySelector('.vg-mh-sub');
+    const rowsEl = shadow.querySelector('.vg-rows');
     const tabBtns = shadow.querySelectorAll('.vg-tab');
     const clipBtn = shadow.querySelector('[data-action="clip-here"]');
     const clipTextEl = shadow.querySelector('.vg-clip-text');
     const playlistBtn = shadow.querySelector('[data-action="playlist"]');
+    const resetPosBtn = shadow.querySelector('[data-action="reset-pos"]');
     const fsBtn = shadow.querySelector('[data-action="toggle-fs"]');
     const fsTextEl = shadow.querySelector('.vg-fs-text');
 
     let isMenuOpen = false;
     let activeTab = isAudioTag ? 'audio' : 'video';
-    let hideTimeout = null;
+    let fadeTimer = null;
+    let tipTimer = null;
+    let stateResetTimer = null;
     let currentLookup = null;
     let lookupStartedFor = '';
 
     function updateDrmUi() {
       if (isDrmProtected(mediaEl)) {
-        barEl.classList.add('drm');
-        logoEl.style.background = 'rgba(245, 158, 11, 0.2)';
-        logoEl.innerHTML = ICON_LOCK;
+        pillEl.classList.add('drm');
+        icoEl.innerHTML = ICON_LOCK;
         labelEl.textContent = 'Korumalı video';
-        badgeEl.style.display = 'none';
+        chipEl.style.display = 'none';
       }
     }
     updateDrmUi();
 
-    function flashStatus(text, color) {
-      const prev = isDrmProtected(mediaEl) ? 'Korumalı video' : isAudioTag ? 'Sesi İndir' : 'İndir';
+    function flashPillState(state, text) {
+      clearTimeout(stateResetTimer);
+      pillEl.setAttribute('data-state', state);
+      const baseText = isDrmProtected(mediaEl)
+        ? 'Korumalı video'
+        : isAudioTag
+          ? 'Sesi İndir'
+          : 'İndir';
       labelEl.textContent = text;
-      labelEl.style.color = color || '';
-      setTimeout(() => {
-        labelEl.textContent = prev;
-        labelEl.style.color = '';
+      stateResetTimer = setTimeout(() => {
+        pillEl.removeAttribute('data-state');
+        labelEl.textContent = baseText;
       }, 2400);
     }
 
     function setTab(tab) {
       activeTab = tab;
       tabBtns.forEach(b => b.classList.toggle('active', b.getAttribute('data-tab') === tab));
-      renderChoices();
+      renderMenuContent();
     }
 
     tabBtns.forEach(b => {
@@ -771,47 +983,93 @@
       return resolveVideoOwnUrl(mediaEl);
     }
 
-    function renderChoices() {
+    function updateHeaderMeta() {
+      const d = currentLookup?.data;
+      const dom = cleanDomain(location.href) || 'web';
+      const title = d?.title || document.title || 'Video';
+      mhTitle.textContent = title;
+      const dur = d?.duration || (Number.isFinite(mediaEl.duration) ? mediaEl.duration : 0);
+      const parts = [];
+      if (d?.isLive) parts.push('CANLI YAYIN');
+      else if (dur > 0) parts.push(formatTimestamp(dur));
+      parts.push(dom);
+      if (d?.bestLabel) parts.push(`En iyi: ${d.bestLabel}`);
+      mhSub.textContent = parts.join(' • ');
+    }
+
+    function renderFallbackHlsRows() {
+      rowsEl.innerHTML = '';
+      if (activeTab === 'video' || activeTab === 'silent') {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'vg-row';
+        btn.innerHTML = `<span class="vg-row-l"><span class="vg-ext">MP4</span><span>En İyi Kalite (Orijinal Akış)</span></span><span class="vg-row-r"><span>Otomatik</span><span class="vg-row-dl">${ICON_DL}</span></span>`;
+        btn.addEventListener('click', e => {
+          e.stopPropagation();
+          triggerQuickDownload({ formatId: 'best', asAudio: false });
+        });
+        rowsEl.appendChild(btn);
+      } else if (activeTab === 'audio') {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'vg-row';
+        btn.innerHTML = `<span class="vg-row-l"><span class="vg-ext">MP3</span><span>Sadece Ses (En Yüksek Kalite)</span></span><span class="vg-row-r"><span>320 kbps</span><span class="vg-row-dl">${ICON_DL}</span></span>`;
+        btn.addEventListener('click', e => {
+          e.stopPropagation();
+          triggerQuickDownload({ asAudio: true });
+        });
+        rowsEl.appendChild(btn);
+      } else {
+        rowsEl.innerHTML = `<div class="vg-status">Bu akış için ayrı altyazı listesi algılanmadı.</div>`;
+      }
+    }
+
+    function renderMenuContent() {
+      updateHeaderMeta();
       const resolved = resolveCurrentTarget();
       playlistBtn.style.display = resolved.playlistUrl ? 'flex' : 'none';
       const curSec = Math.floor(mediaEl.currentTime || 0);
-      clipBtn.style.display = !isAudioTag && curSec >= 0 ? 'flex' : 'none';
+      clipBtn.style.display = !isAudioTag ? 'flex' : 'none';
       clipTextEl.textContent =
-        curSec > 2
-          ? `${formatTimestamp(curSec)} konumundan itibaren indir`
-          : 'Kesit olarak indir...';
-      fsTextEl.textContent = hideInFullscreen
-        ? '✓ Tam ekranda gizli (Göster)'
-        : 'Tam ekranda gizle';
+        curSec > 2 ? `${formatTimestamp(curSec)} konumundan kesit indir` : 'Kesit olarak indir...';
+      fsTextEl.textContent = hideInFullscreen ? '✓ Tam ekranda gizli' : 'Tam ekranda gizle';
 
       if (isDrmProtected(mediaEl)) {
-        listEl.innerHTML = `<div class="vg-status">Bu video DRM korumalı olduğu için kaydedilemez.</div>`;
+        rowsEl.innerHTML = `<div class="vg-status">Bu video DRM korumalı olduğu için kaydedilemez.</div>`;
+        return;
+      }
+
+      if (
+        !VIDEO_PORTAL_RE.test(location.hostname) &&
+        (!currentLookup || currentLookup.state === 'error')
+      ) {
+        renderFallbackHlsRows();
         return;
       }
 
       if (!currentLookup || currentLookup.state === 'loading') {
-        listEl.innerHTML = `<div class="vg-status">Kaliteler analiz ediliyor...</div>`;
+        rowsEl.innerHTML = `<div class="vg-status"><span class="vg-spin"></span><span>Kaliteler ve boyutlar taranıyor...</span></div>`;
         return;
       }
 
       if (currentLookup.state === 'error' || !currentLookup.data) {
-        const msg =
-          currentLookup.reason === 'unauthorized'
-            ? 'Eklenti eşleştirmesi gerekiyor'
-            : currentLookup.reason === 'offline'
-              ? 'VoltGet masaüstü uygulaması kapalı'
-              : 'Hızlı ön-analiz yok — en iyi kalitede indirebilirsiniz';
-        listEl.innerHTML = `<div class="vg-status">${msg}</div>`;
+        if (currentLookup.reason === 'unauthorized') {
+          rowsEl.innerHTML = `<div class="vg-status">Eklenti eşleştirmesi gerekiyor — VoltGet'ten token eşleştirin.</div>`;
+        } else if (currentLookup.reason === 'offline') {
+          rowsEl.innerHTML = `<div class="vg-status">VoltGet masaüstü uygulaması kapalı görünüyor.</div>`;
+        } else {
+          renderFallbackHlsRows();
+        }
         return;
       }
 
       const d = currentLookup.data;
-      listEl.innerHTML = '';
+      rowsEl.innerHTML = '';
 
       if (activeTab === 'video') {
         const rows = Array.isArray(d.video) ? d.video : [];
         if (!rows.length) {
-          listEl.innerHTML = `<div class="vg-status">Video formatı bulunamadı</div>`;
+          renderFallbackHlsRows();
           return;
         }
         for (const row of rows) {
@@ -819,10 +1077,16 @@
           btn.type = 'button';
           btn.className = 'vg-row';
           const sizeStr = formatBytes(row.filesize);
-          const right = [row.ext ? row.ext.toUpperCase() : 'MP4', sizeStr]
-            .filter(Boolean)
-            .join(' • ');
-          btn.innerHTML = `<span>${row.label}</span><span class="vg-row-meta">${right}</span>`;
+          btn.innerHTML = `
+            <span class="vg-row-l">
+              <span class="vg-ext">${escapeHtml((row.ext || 'mp4').toUpperCase())}</span>
+              <span>${escapeHtml(row.label)}</span>
+            </span>
+            <span class="vg-row-r">
+              <span>${escapeHtml(sizeStr || (row.tbr ? Math.round(row.tbr) + ' kbps' : ''))}</span>
+              <span class="vg-row-dl">${ICON_DL}</span>
+            </span>
+          `;
           btn.addEventListener('click', e => {
             e.stopPropagation();
             triggerQuickDownload({
@@ -832,26 +1096,70 @@
               title: d.title,
             });
           });
-          listEl.appendChild(btn);
+          rowsEl.appendChild(btn);
         }
-      } else if (activeTab === 'audio') {
-        const rows = Array.isArray(d.audio) ? d.audio : [];
-        const mp3Btn = document.createElement('button');
-        mp3Btn.type = 'button';
-        mp3Btn.className = 'vg-row';
-        mp3Btn.innerHTML = `<span>MP3 • En İyi Ses</span><span class="vg-row-meta">Dönüştür</span>`;
-        mp3Btn.addEventListener('click', e => {
-          e.stopPropagation();
-          triggerQuickDownload({ asAudio: true, title: d.title });
-        });
-        listEl.appendChild(mp3Btn);
-
+      } else if (activeTab === 'silent') {
+        const rows = Array.isArray(d.videoOnly) ? d.videoOnly : [];
+        if (!rows.length) {
+          rowsEl.innerHTML = `<div class="vg-status">Ayrı sessiz video akışı bulunamadı.</div>`;
+          return;
+        }
         for (const row of rows) {
           const btn = document.createElement('button');
           btn.type = 'button';
           btn.className = 'vg-row';
           const sizeStr = formatBytes(row.filesize);
-          btn.innerHTML = `<span>${row.label}</span><span class="vg-row-meta">${sizeStr || 'Ses'}</span>`;
+          btn.innerHTML = `
+            <span class="vg-row-l">
+              <span class="vg-ext">${escapeHtml((row.ext || 'mp4').toUpperCase())}</span>
+              <span>${escapeHtml(row.label)}</span>
+            </span>
+            <span class="vg-row-r">
+              <span>${escapeHtml(sizeStr)}</span>
+              <span class="vg-row-dl">${ICON_DL}</span>
+            </span>
+          `;
+          btn.addEventListener('click', e => {
+            e.stopPropagation();
+            triggerQuickDownload({
+              formatId: row.id,
+              isAudioOnly: true,
+              asAudio: false,
+              title: d.title,
+            });
+          });
+          rowsEl.appendChild(btn);
+        }
+      } else if (activeTab === 'audio') {
+        const mp3Btn = document.createElement('button');
+        mp3Btn.type = 'button';
+        mp3Btn.className = 'vg-row';
+        mp3Btn.innerHTML = `
+          <span class="vg-row-l"><span class="vg-ext">MP3</span><span>En Yüksek Ses Kalitesi</span></span>
+          <span class="vg-row-r"><span>Dönüştür</span><span class="vg-row-dl">${ICON_DL}</span></span>
+        `;
+        mp3Btn.addEventListener('click', e => {
+          e.stopPropagation();
+          triggerQuickDownload({ asAudio: true, title: d.title });
+        });
+        rowsEl.appendChild(mp3Btn);
+
+        const rows = Array.isArray(d.audio) ? d.audio : [];
+        for (const row of rows) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'vg-row';
+          const sizeStr = formatBytes(row.filesize);
+          btn.innerHTML = `
+            <span class="vg-row-l">
+              <span class="vg-ext">${escapeHtml((row.ext || 'm4a').toUpperCase())}</span>
+              <span>${escapeHtml(row.label)}</span>
+            </span>
+            <span class="vg-row-r">
+              <span>${escapeHtml(sizeStr || 'Ses')}</span>
+              <span class="vg-row-dl">${ICON_DL}</span>
+            </span>
+          `;
           btn.addEventListener('click', e => {
             e.stopPropagation();
             triggerQuickDownload({
@@ -862,19 +1170,28 @@
               title: d.title,
             });
           });
-          listEl.appendChild(btn);
+          rowsEl.appendChild(btn);
         }
       } else if (activeTab === 'sub') {
         const subs = Array.isArray(d.subtitles) ? d.subtitles : [];
         if (!subs.length) {
-          listEl.innerHTML = `<div class="vg-status">Bu video için altyazı bulunamadı</div>`;
+          rowsEl.innerHTML = `<div class="vg-status">Bu video için altyazı bulunamadı.</div>`;
           return;
         }
         for (const sub of subs) {
           const btn = document.createElement('button');
           btn.type = 'button';
           btn.className = 'vg-row';
-          btn.innerHTML = `<span>${sub.name} (${sub.lang})</span><span class="vg-row-meta">${sub.auto ? 'Oto • SRT' : 'SRT'}</span>`;
+          btn.innerHTML = `
+            <span class="vg-row-l">
+              <span class="vg-ext">SRT</span>
+              <span>${escapeHtml(sub.name)} (${escapeHtml(sub.lang)})</span>
+            </span>
+            <span class="vg-row-r">
+              <span>${sub.auto ? 'Otomatik' : 'Manuel'}</span>
+              <span class="vg-row-dl">${ICON_DL}</span>
+            </span>
+          `;
           btn.addEventListener('click', e => {
             e.stopPropagation();
             triggerQuickDownload({
@@ -883,8 +1200,24 @@
               title: d.title,
             });
           });
-          listEl.appendChild(btn);
+          rowsEl.appendChild(btn);
         }
+      }
+    }
+
+    function applyLookupBadge(d) {
+      if (!d) return;
+      if (d.isLive) {
+        chipEl.textContent = 'CANLI';
+        chipEl.classList.add('live');
+        chipEl.style.display = 'inline-block';
+        tipWhat.textContent = 'Canlı yayını VoltGet ile kaydet';
+      } else if (d.bestLabel) {
+        chipEl.textContent = d.bestLabel;
+        chipEl.classList.remove('live');
+        chipEl.style.display = 'inline-block';
+        const bestSize = formatBytes(d.video?.[0]?.filesize);
+        tipWhat.textContent = `Tek tıkla indir: ${d.bestLabel}${bestSize ? ' (' + bestSize + ')' : ''}`;
       }
     }
 
@@ -901,13 +1234,13 @@
         currentLookup = cached;
         lookupStartedFor = targetUrl;
         applyLookupBadge(cached.data);
-        renderChoices();
+        renderMenuContent();
         return;
       }
 
       lookupStartedFor = targetUrl;
       currentLookup = { state: 'loading', data: null, at: Date.now() };
-      renderChoices();
+      renderMenuContent();
 
       chrome.runtime.sendMessage(
         {
@@ -929,66 +1262,91 @@
             lookupCache.set(targetUrl, currentLookup);
             applyLookupBadge(res);
           }
-          renderChoices();
+          renderMenuContent();
         }
       );
     }
 
-    function applyLookupBadge(d) {
-      if (!d) return;
-      if (d.isLive) {
-        badgeEl.textContent = 'CANLI';
-        badgeEl.classList.add('live');
-        badgeEl.style.display = 'inline-block';
-      } else if (d.bestLabel) {
-        badgeEl.textContent = d.bestLabel;
-        badgeEl.classList.remove('live');
-        badgeEl.style.display = 'inline-block';
-      }
-    }
-
     function closeMenu() {
       isMenuOpen = false;
-      menu.classList.remove('open');
+      menuEl.classList.remove('open');
+      moreBtn.setAttribute('aria-expanded', 'false');
+    }
+
+    function openMenu() {
+      isMenuOpen = true;
+      tipEl.classList.remove('on');
+      // Viewport'a göre menüyü akıllı hizala (ekran dışına taşmasın)
+      const hRect = host.getBoundingClientRect();
+      const openLeft = hRect.right < 330;
+      const openUp = window.innerHeight - hRect.bottom < 340 && hRect.top > 340;
+      menuEl.classList.toggle('align-left', openLeft);
+      menuEl.classList.toggle('align-top', openUp);
+      menuEl.classList.add('open');
+      moreBtn.setAttribute('aria-expanded', 'true');
+      if (VIDEO_PORTAL_RE.test(location.hostname)) {
+        ensureLookup();
+      }
+      renderMenuContent();
     }
 
     function triggerQuickDownload(extraOpts) {
       closeMenu();
       if (isDrmProtected(mediaEl)) {
-        flashStatus('DRM korumalı!', '#fbbf24');
+        flashPillState('warn', 'DRM korumalı');
         return;
       }
       const resolved = resolveCurrentTarget();
-      flashStatus('Başlatılıyor...', '#60a5fa');
+      flashPillState('sending', 'Başlatılıyor...');
 
-      chrome.runtime.sendMessage(
-        {
-          type: 'quick_download',
-          data: {
-            url: extraOpts.overrideUrl || resolved.url,
-            pageUrl: location.href,
-            title: extraOpts.title || document.title || 'Video',
-            ...extraOpts,
+      const sendQuick = bestStream => {
+        const isPortal = VIDEO_PORTAL_RE.test(location.hostname);
+        const realUrl =
+          extraOpts.overrideUrl ||
+          (resolved.isResolved
+            ? resolved.url
+            : isPortal
+              ? location.href
+              : bestStream?.url || resolved.url || location.href);
+
+        chrome.runtime.sendMessage(
+          {
+            type: 'quick_download',
+            data: {
+              url: realUrl,
+              rawUrl: bestStream?.rawUrl || undefined,
+              referer: bestStream?.referer || undefined,
+              origin: bestStream?.origin || undefined,
+              pageUrl: location.href,
+              title: extraOpts.title || currentLookup?.data?.title || document.title || 'Video',
+              ...extraOpts,
+            },
           },
-        },
-        res => {
-          if (chrome.runtime.lastError || !res || !res.ok) {
-            if (res?.reason === 'unauthorized') flashStatus('Eşleştirme gerekli!', '#fde047');
-            else flashStatus('VoltGet kapalı!', '#fca5a5');
-          } else {
-            flashStatus('İndirme başladı ✓', '#4ade80');
+          res => {
+            if (chrome.runtime.lastError || !res || !res.ok) {
+              if (res?.reason === 'unauthorized') flashPillState('warn', 'Eşleştirme gerekli');
+              else flashPillState('err', 'VoltGet kapalı');
+            } else {
+              flashPillState('sent', 'İndirme başladı ✓');
+            }
           }
-        }
-      );
+        );
+      };
+
+      if (!VIDEO_PORTAL_RE.test(location.hostname) && !extraOpts.overrideUrl) {
+        chrome.runtime.sendMessage({ type: 'get_best_stream', pageUrl: location.href }, sendQuick);
+      } else {
+        sendQuick(null);
+      }
     }
 
     function triggerDialog(extra) {
       closeMenu();
       if (isDrmProtected(mediaEl)) {
-        flashStatus('DRM korumalı!', '#fbbf24');
+        flashPillState('warn', 'DRM korumalı');
         return;
       }
-      flashStatus('Kontrol ediliyor...', '#60a5fa');
+      flashPillState('sending', 'Gönderiliyor...');
       const resolved = resolveCurrentTarget();
 
       chrome.runtime.sendMessage(
@@ -1023,10 +1381,10 @@
             },
             res => {
               if (chrome.runtime.lastError || !res || !res.ok) {
-                if (res?.reason === 'unauthorized') flashStatus('Eşleştirme gerekli!', '#fde047');
-                else flashStatus('VoltGet kapalı!', '#fca5a5');
+                if (res?.reason === 'unauthorized') flashPillState('warn', 'Eşleştirme gerekli');
+                else flashPillState('err', 'VoltGet kapalı');
               } else {
-                flashStatus('VoltGet’e gönderildi ✓', '#4ade80');
+                flashPillState('sent', 'Gönderildi ✓');
               }
             }
           );
@@ -1035,7 +1393,7 @@
     }
 
     // Ana butona 1 tık: ön-analiz hazırsa 1 tıkla indir, değilse dialog aç
-    directBtn.addEventListener('click', e => {
+    goBtn.addEventListener('click', e => {
       e.stopPropagation();
       if (currentLookup?.state === 'ready' && currentLookup.data) {
         const best = isAudioTag
@@ -1051,19 +1409,13 @@
       }
     });
 
-    caretBtn.addEventListener('click', e => {
+    moreBtn.addEventListener('click', e => {
       e.stopPropagation();
-      isMenuOpen = !isMenuOpen;
-      menu.classList.toggle('open', isMenuOpen);
-      if (isMenuOpen) {
-        menu.classList.toggle('align-left', preferredCorner.endsWith('left'));
-        menu.classList.toggle('align-top', preferredCorner.startsWith('bottom'));
-        ensureLookup();
-        renderChoices();
-      }
+      if (isMenuOpen) closeMenu();
+      else openMenu();
     });
 
-    closeBtn.addEventListener('click', e => {
+    xBtn.addEventListener('click', e => {
       e.stopPropagation();
       siteDismissed = true;
       destroyAllOverlays();
@@ -1088,10 +1440,16 @@
       triggerDialog({});
     });
 
+    resetPosBtn.addEventListener('click', e => {
+      e.stopPropagation();
+      saveOverlayPrefs({ corner: 'top-right' });
+      closeMenu();
+    });
+
     fsBtn.addEventListener('click', e => {
       e.stopPropagation();
       saveOverlayPrefs({ hideInFullscreen: !hideInFullscreen });
-      renderChoices();
+      renderMenuContent();
     });
 
     shadow.querySelector('[data-action="exclude-site"]').addEventListener('click', e => {
@@ -1102,21 +1460,47 @@
       });
     });
 
-    // Sürükle & Köşeye Yapıştır (Corner-Snap + site bazlı hafıza)
+    // Hover ipucu (MDM tarzı)
+    goBtn.addEventListener('mouseenter', () => {
+      if (isMenuOpen) return;
+      clearTimeout(tipTimer);
+      tipTimer = setTimeout(() => {
+        if (!isMenuOpen) {
+          const hRect = host.getBoundingClientRect();
+          tipEl.classList.toggle('align-left', hRect.right < 290);
+          tipEl.classList.add('on');
+        }
+      }, 450);
+    });
+    goBtn.addEventListener('mouseleave', () => {
+      clearTimeout(tipTimer);
+      tipEl.classList.remove('on');
+    });
+
+    // Sürükle & Köşeye / Üst Dış Kenara Yapıştır (MDM GAP = 6px)
     let dragging = false;
     gripEl.addEventListener('pointerdown', e => {
       e.stopPropagation();
       e.preventDefault();
       dragging = true;
+      closeMenu();
+      tipEl.classList.remove('on');
+      pillEl.classList.add('dragging');
       gripEl.setPointerCapture?.(e.pointerId);
+
       const onMove = ev => {
         if (!dragging) return;
         const vRect = mediaEl.getBoundingClientRect();
         const midX = vRect.left + vRect.width / 2;
         const midY = vRect.top + vRect.height / 2;
         const horiz = ev.clientX < midX ? 'left' : 'right';
-        const vert = ev.clientY < midY ? 'top' : 'bottom';
-        const nextCorner = `${vert}-${horiz}`;
+        let nextCorner;
+        if (ev.clientY < vRect.top + 4 && vRect.top > 42) {
+          nextCorner = `outside-top-${horiz}`;
+        } else {
+          const vert = ev.clientY < midY ? 'top' : 'bottom';
+          nextCorner = `${vert}-${horiz}`;
+        }
         if (nextCorner !== preferredCorner) {
           preferredCorner = nextCorner;
           updatePosition();
@@ -1125,6 +1509,7 @@
       const onUp = () => {
         if (!dragging) return;
         dragging = false;
+        pillEl.classList.remove('dragging');
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', onUp);
         saveOverlayPrefs({ corner: preferredCorner });
@@ -1136,7 +1521,14 @@
     const onDocClick = () => {
       if (isMenuOpen) closeMenu();
     };
+    const onDocKey = e => {
+      if (e.key === 'Escape' && isMenuOpen) {
+        e.stopPropagation();
+        closeMenu();
+      }
+    };
     document.addEventListener('click', onDocClick);
+    document.addEventListener('keydown', onDocKey);
 
     function updatePosition() {
       if (!mediaEl.isConnected) {
@@ -1161,15 +1553,19 @@
         return;
       }
       host.style.display = 'block';
+      pillEl.classList.toggle('compact', vRect.width < 340);
 
-      const pillW = host.offsetWidth || 165;
-      const pillH = host.offsetHeight || 34;
+      // Sayfa temasını canlı güncelle (YouTube Dark/Light geçişleri için)
+      rootEl.classList.toggle('dark', detectDarkScheme());
+
+      const pillW = pillEl.offsetWidth || 156;
+      const pillH = pillEl.offsetHeight || 32;
 
       if (inFs) {
         if (host.parentElement !== fsEl) fsEl.appendChild(host);
         host.style.position = 'fixed';
-        host.style.top = preferredCorner.startsWith('top') ? '16px' : 'auto';
-        host.style.bottom = preferredCorner.startsWith('bottom') ? '68px' : 'auto';
+        host.style.top = preferredCorner.includes('bottom') ? 'auto' : '16px';
+        host.style.bottom = preferredCorner.includes('bottom') ? '68px' : 'auto';
         host.style.left = preferredCorner.endsWith('left') ? '20px' : 'auto';
         host.style.right = preferredCorner.endsWith('right') ? '24px' : 'auto';
       } else {
@@ -1177,13 +1573,18 @@
         host.style.position = 'absolute';
         host.style.right = 'auto';
         host.style.bottom = 'auto';
-        const top = preferredCorner.startsWith('bottom')
-          ? window.scrollY + vRect.bottom - pillH - 12
-          : window.scrollY + vRect.top + 10;
+        let top;
+        if (preferredCorner.startsWith('outside-top') && vRect.top > pillH + 10) {
+          top = window.scrollY + vRect.top - pillH - 6;
+        } else if (preferredCorner.startsWith('bottom')) {
+          top = window.scrollY + vRect.bottom - pillH - 12;
+        } else {
+          top = window.scrollY + vRect.top + 10;
+        }
         let left = preferredCorner.endsWith('left')
           ? window.scrollX + vRect.left + 10
           : window.scrollX + vRect.right - pillW - 10;
-        if (left < window.scrollX + vRect.left + 8) left = window.scrollX + vRect.left + 8;
+        if (left < window.scrollX + vRect.left + 6) left = window.scrollX + vRect.left + 6;
         host.style.top = Math.max(0, top) + 'px';
         host.style.left = Math.max(0, left) + 'px';
       }
@@ -1191,23 +1592,26 @@
 
     function showOverlay() {
       updatePosition();
-      host.style.opacity = '1';
-      host.style.transform = 'translateY(0)';
-      clearTimeout(hideTimeout);
+      pillEl.classList.add('shown');
+      pillEl.classList.remove('faint');
+      clearTimeout(fadeTimer);
       syncStreamFromBackground();
-      // Canlı ön-analizi sessizce tetikle (desteklenen video sitelerinde)
       if (!isAudioTag && VIDEO_PORTAL_RE.test(location.hostname)) {
         ensureLookup();
       }
     }
 
-    function scheduleHide() {
+    function scheduleFade() {
       if (isMenuOpen || dragging) return;
-      clearTimeout(hideTimeout);
-      hideTimeout = setTimeout(() => {
+      clearTimeout(fadeTimer);
+      fadeTimer = setTimeout(() => {
         if (!isMenuOpen && !dragging) {
-          host.style.opacity = '0';
-          host.style.transform = 'translateY(-4px)';
+          // Oynatılırken yarı saydam (faint) bekler, video üstünü kapatmaz; hover olunca anında canlanır
+          if (!mediaEl.paused) {
+            pillEl.classList.add('faint');
+          } else {
+            pillEl.classList.remove('shown', 'faint');
+          }
         }
       }, 2600);
     }
@@ -1219,33 +1623,37 @@
 
     mediaEl.addEventListener('mouseenter', showOverlay);
     mediaEl.addEventListener('mousemove', showOverlay);
-    mediaEl.addEventListener('mouseleave', scheduleHide);
+    mediaEl.addEventListener('mouseleave', scheduleFade);
     mediaEl.addEventListener('play', showOverlay);
 
     if (playerContainer && playerContainer !== mediaEl) {
       playerContainer.addEventListener('mouseenter', showOverlay);
       playerContainer.addEventListener('mousemove', showOverlay);
-      playerContainer.addEventListener('mouseleave', scheduleHide);
+      playerContainer.addEventListener('mouseleave', scheduleFade);
     }
 
     host.addEventListener('mouseenter', () => {
-      clearTimeout(hideTimeout);
-      host.style.opacity = '1';
+      clearTimeout(fadeTimer);
+      pillEl.classList.add('shown');
+      pillEl.classList.remove('faint');
     });
-    host.addEventListener('mouseleave', scheduleHide);
+    host.addEventListener('mouseleave', scheduleFade);
 
     function destroy() {
-      clearTimeout(hideTimeout);
+      clearTimeout(fadeTimer);
+      clearTimeout(tipTimer);
+      clearTimeout(stateResetTimer);
       document.removeEventListener('click', onDocClick);
+      document.removeEventListener('keydown', onDocKey);
       mediaEl.removeEventListener('encrypted', onEncrypted);
       mediaEl.removeEventListener('mouseenter', showOverlay);
       mediaEl.removeEventListener('mousemove', showOverlay);
-      mediaEl.removeEventListener('mouseleave', scheduleHide);
+      mediaEl.removeEventListener('mouseleave', scheduleFade);
       mediaEl.removeEventListener('play', showOverlay);
       if (playerContainer && playerContainer !== mediaEl) {
         playerContainer.removeEventListener('mouseenter', showOverlay);
         playerContainer.removeEventListener('mousemove', showOverlay);
-        playerContainer.removeEventListener('mouseleave', scheduleHide);
+        playerContainer.removeEventListener('mouseleave', scheduleFade);
       }
       host.remove();
     }

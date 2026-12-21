@@ -1,3 +1,4 @@
+import { spawn } from 'child_process';
 import { describe, it, expect, vi } from 'vitest';
 import {
   scheduleRetry,
@@ -6,6 +7,8 @@ import {
   type RetryPolicy,
 } from './retry.ts';
 import { killProcessTree } from '../utils/process.ts';
+
+vi.unmock('child_process');
 
 describe('cancellation & retry prevention', () => {
   const testPolicy: RetryPolicy = {
@@ -55,14 +58,72 @@ describe('cancellation & retry prevention', () => {
     expect(downloadStarter).not.toHaveBeenCalled();
   });
 
-  it('killProcessTree handles null, undefined and dead processes gracefully', () => {
-    expect(() => killProcessTree(null)).not.toThrow();
-    expect(() => killProcessTree(undefined)).not.toThrow();
-    expect(() =>
+  it('killProcessTree handles null, undefined and dead processes gracefully', async () => {
+    await expect(killProcessTree(null)).resolves.toBeUndefined();
+    await expect(killProcessTree(undefined)).resolves.toBeUndefined();
+    await expect(
       killProcessTree({
         pid: 999999999,
         kill: vi.fn(),
       } as any)
-    ).not.toThrow();
+    ).resolves.toBeUndefined();
+  });
+
+  it('killProcessTree terminates both parent and spawned child processes without orphaning', async () => {
+    // PyInstaller yt-dlp.exe gibi üst süreç + alt süreç ağacı simülasyonu
+    const childCode = [
+      'const { spawn } = require("child_process");',
+      'const sub = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore", windowsHide: true });',
+      'process.stdout.write("CHILD_PID:" + sub.pid + "\\n");',
+      'setInterval(() => {}, 1000);',
+    ].join(' ');
+    const parent = spawn(process.execPath, ['--input-type=commonjs', '-e', childCode], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+
+    let childPid = 0;
+    try {
+      childPid = await new Promise<number>((resolve, reject) => {
+        const timer = setTimeout(
+          () => reject(new Error(`timeout waiting for child pid (stderr: ${errBuf})`)),
+          8000
+        );
+        let buf = '';
+        let errBuf = '';
+        parent.stderr.on('data', (chunk: Buffer) => {
+          errBuf += chunk.toString();
+        });
+        parent.stdout.on('data', (chunk: Buffer) => {
+          buf += chunk.toString();
+          const m = buf.match(/CHILD_PID:(\d+)/);
+          if (m) {
+            clearTimeout(timer);
+            resolve(Number(m[1]));
+          }
+        });
+      });
+
+      await killProcessTree(parent);
+      // Kısa bir süre sonra hem üst hem alt PID'in tamamen öldüğünü doğrula
+      await new Promise(r => setTimeout(r, 300));
+      const isAlive = (pid: number) => {
+        try {
+          process.kill(pid, 0);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      expect(isAlive(parent.pid!)).toBe(false);
+      expect(isAlive(childPid)).toBe(false);
+    } finally {
+      await killProcessTree(parent);
+      if (childPid > 0) {
+        try {
+          process.kill(childPid, 'SIGKILL');
+        } catch {}
+      }
+    }
   });
 });

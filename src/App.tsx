@@ -1107,7 +1107,11 @@ export default function App() {
                   window.api?.pauseDownload?.(id)?.catch?.(() => {});
                 } catch {}
                 setJobs(j =>
-                  j.map(x => (x.id === id ? { ...x, status: 'paused', log: 'Duraklatıldı' } : x))
+                  j.map(x =>
+                    x.id === id
+                      ? { ...x, status: 'paused', speed: '-', eta: '-', log: 'Duraklatıldı' }
+                      : x
+                  )
                 );
               }}
               onResume={async job => {

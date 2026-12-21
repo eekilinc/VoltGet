@@ -70,6 +70,9 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
   async function doStartDownload(id: string, opts: any): Promise<void> {
     const appConfig = deps.getAppConfig();
     const mainWindow = deps.getMainWindow();
+    // Önceki duraklatma/iptal bayraklarını temizle (devam ettirme / yeniden deneme için)
+    deps.pausingIds.delete(id);
+    deps.cancelledIds.delete(id);
 
     const rawOriginalUrl = String(opts.rawUrl || opts.url || '');
     let finalUrl = opts.skipMasterNormalize
@@ -268,6 +271,10 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
     }
     args.push(finalUrl);
 
+    if (deps.pausingIds.has(id) || deps.cancelledIds.has(id)) {
+      return;
+    }
+
     log.info('[VoltGet] starting download process', { id, ytdlp });
     const proc: ChildProcess = spawnYtDlp(ytdlp, args);
 
@@ -290,14 +297,14 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
     });
 
     deps.activeDownloads.set(id, {
-      pause: () => {
+      pause: async () => {
         try {
-          killProcessTree(proc);
+          await killProcessTree(proc);
         } catch {}
       },
-      kill: () => {
+      kill: async () => {
         try {
-          killProcessTree(proc);
+          await killProcessTree(proc);
         } catch {}
       },
       stopAndKeep: () => {
@@ -316,12 +323,12 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
           try {
             proc.kill('SIGINT');
           } catch {
-            killProcessTree(proc);
+            void killProcessTree(proc);
           }
           setTimeout(() => {
             if (!proc.killed && proc.exitCode === null) {
               try {
-                killProcessTree(proc);
+                void killProcessTree(proc);
               } catch {}
             }
           }, 2500);
@@ -347,6 +354,7 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
     let downloadedFilePath = '';
 
     proc.stdout?.on('data', (d: Buffer) => {
+      if (deps.pausingIds.has(id) || deps.cancelledIds.has(id)) return;
       const text = d.toString();
       const dest = extractDestinationFromOutput(text, outDir);
       if (dest) downloadedFilePath = dest;
@@ -380,6 +388,7 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
     });
 
     proc.stderr?.on('data', (d: Buffer) => {
+      if (deps.pausingIds.has(id) || deps.cancelledIds.has(id)) return;
       const errText = d.toString();
       log.error('[yt-dlp error output]', { output: errText.slice(0, 300) });
       if (mainWindow && !mainWindow.isDestroyed())
@@ -483,7 +492,7 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
           id,
           getRetryPolicyFrom(appConfig),
           () => {
-            if (deps.cancelledIds.has(id)) return;
+            if (deps.cancelledIds.has(id) || deps.pausingIds.has(id)) return;
             deps.activeOpts.set(id, { ...opts, url: finalUrl });
             void doStartDownload(id, opts).catch(e =>
               log.error('[VoltGet] retry failed', { error: String(e) })
@@ -516,7 +525,7 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
 
       // Eğer yt-dlp hata verdiyse ve HLS / doğrudan akış ise otomatik FFmpeg fallback çalıştır!
       if (shouldRunFfmpegFallback(code, isHls)) {
-        if (deps.cancelledIds.has(id)) return;
+        if (deps.cancelledIds.has(id) || deps.pausingIds.has(id)) return;
         if (!deps.isFfmpegOk()) {
           log.error(
             '[VoltGet] ffmpeg missing, cannot run HLS fallback. Install: winget install Gyan.FFmpeg'
@@ -558,14 +567,14 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
         const ffProc = spawn(ffmpegPath, ffArgs);
         let ffStderrTail = '';
         deps.activeDownloads.set(id, {
-          pause: () => {
+          pause: async () => {
             try {
-              killProcessTree(ffProc);
+              await killProcessTree(ffProc);
             } catch {}
           },
-          kill: () => {
+          kill: async () => {
             try {
-              killProcessTree(ffProc);
+              await killProcessTree(ffProc);
             } catch {}
             try {
               if (fs.existsSync(tempOut)) fs.unlinkSync(tempOut);
@@ -588,6 +597,7 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
         });
 
         ffProc.stderr.on('data', (d: Buffer) => {
+          if (deps.pausingIds.has(id) || deps.cancelledIds.has(id)) return;
           const t = d.toString();
           ffStderrTail = (ffStderrTail + t).slice(-1500);
           const parsed = parseFfmpegProgressLine(t);
@@ -675,7 +685,7 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
               id,
               getRetryPolicyFrom(appConfig),
               () => {
-                if (deps.cancelledIds.has(id)) return;
+                if (deps.cancelledIds.has(id) || deps.pausingIds.has(id)) return;
                 deps.activeOpts.set(id, { ...opts, url: finalUrl });
                 void doStartDownload(id, opts).catch(e =>
                   log.error('[VoltGet] retry failed', { error: String(e) })

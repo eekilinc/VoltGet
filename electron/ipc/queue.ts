@@ -110,6 +110,11 @@ export function registerQueueIpc(deps: QueueIpcDeps) {
   });
 
   ipcMain.handle('pause-download', async (_e, id: string) => {
+    deps.pausingIds.add(id);
+    try {
+      deps.cancelScheduledRetry?.(id);
+    } catch {}
+
     const idx = deps.pendingQueue.findIndex(q => q.id === id);
     if (idx !== -1) {
       const [job] = deps.pendingQueue.splice(idx, 1);
@@ -121,13 +126,18 @@ export function registerQueueIpc(deps: QueueIpcDeps) {
     if (p) {
       const opts = deps.activeOpts.get(id);
       if (opts) deps.pausedDownloads.set(id, opts);
-      deps.pausingIds.add(id);
-      try {
-        deps.cancelScheduledRetry?.(id);
-      } catch {}
       if (typeof p.pause === 'function') await p.pause();
       else if (typeof p.kill === 'function') await p.kill();
       deps.activeDownloads.delete(id);
+      deps.activeOpts.delete(id);
+      deps.updatePowerSaveBlocker();
+      deps.send('download-paused', { id });
+      deps.processPending();
+      return true;
+    }
+    const retryingOpts = deps.activeOpts.get(id);
+    if (retryingOpts) {
+      deps.pausedDownloads.set(id, retryingOpts);
       deps.activeOpts.delete(id);
       deps.updatePowerSaveBlocker();
       deps.send('download-paused', { id });

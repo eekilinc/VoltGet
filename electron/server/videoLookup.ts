@@ -23,6 +23,7 @@ export interface VideoLookupResponse {
   isLive: boolean;
   extractor: string;
   video: CompactVideoChoice[];
+  videoOnly: CompactVideoChoice[];
   audio: CompactVideoChoice[];
   subtitles: Array<{ lang: string; name: string; auto?: boolean }>;
   audioLanguages: Array<{ lang: string; label: string; formatId: string }>;
@@ -121,6 +122,29 @@ export function buildCompactLookupResponse(url: string, info: AnalyzeInfo): Vide
   }
 
   const bestLabel = video[0]?.height ? `${video[0].height}p` : video[0]?.label || 'İndir';
+  const videoOnlyRaw = Array.isArray(info.videoOnlyFormats) ? info.videoOnlyFormats : [];
+  const seenSilent = new Set<string>();
+  const videoOnly: CompactVideoChoice[] = [];
+  for (const f of videoOnlyRaw) {
+    const h = Number(f.height || 0);
+    const fps = Number(f.fps || 0);
+    const k = `${h}_${fps >= 50 ? '60' : '30'}_${f.ext || 'mp4'}`;
+    if (seenSilent.has(k)) continue;
+    seenSilent.add(k);
+    const fpsTag = fps >= 50 ? `${Math.round(fps)}fps` : '';
+    videoOnly.push({
+      id: String(f.id || 'bestvideo'),
+      label: h > 0 ? `${h}p${fpsTag ? ' ' + fpsTag : ''} (Sessiz)` : 'Sessiz Video',
+      ext: String(f.ext || 'mp4'),
+      height: h,
+      fps,
+      filesize: Number(f.filesize || 0),
+      tbr: Number(f.tbr || 0),
+      hasAudio: false,
+      note: 'Sadece görüntü',
+    });
+    if (videoOnly.length >= 8) break;
+  }
 
   return {
     ok: true,
@@ -131,6 +155,7 @@ export function buildCompactLookupResponse(url: string, info: AnalyzeInfo): Vide
     isLive: Boolean(info.isLive),
     extractor: info.extractor || '',
     video,
+    videoOnly,
     audio,
     subtitles: Array.isArray(info.subtitles) ? info.subtitles.slice(0, 20) : [],
     audioLanguages: Array.isArray(info.audioLanguages) ? info.audioLanguages.slice(0, 15) : [],

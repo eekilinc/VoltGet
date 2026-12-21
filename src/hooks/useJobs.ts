@@ -88,23 +88,24 @@ export function useJobs(hasApi: boolean) {
 
           return n;
         }
-        const n = j.map(x =>
-          x.id === d.id
-            ? {
-                ...x,
-                title:
-                  (x.title === 'İndiriliyor...' || x.title === 'İndirme') && d.title
-                    ? d.title
-                    : x.title,
-                percent: d.percent,
-                speed: d.speed,
-                eta: d.eta,
-                total: d.total || x.total,
-                log: d.raw,
-                status: 'downloading' as Job['status'],
-              }
-            : x
-        );
+        const n = j.map(x => {
+          if (x.id !== d.id) return x;
+          // Duraklatılmış bir indirmeye geç düşen tamponlanmış progress olayı durumu tekrar 'downloading' yapmasın
+          if (x.status === 'paused') return x;
+          return {
+            ...x,
+            title:
+              (x.title === 'İndiriliyor...' || x.title === 'İndirme') && d.title
+                ? d.title
+                : x.title,
+            percent: d.percent,
+            speed: d.speed,
+            eta: d.eta,
+            total: d.total || x.total,
+            log: d.raw,
+            status: 'downloading' as Job['status'],
+          };
+        });
 
         return n;
       });
@@ -157,7 +158,9 @@ export function useJobs(hasApi: boolean) {
     };
     const onL = (d: any) => {
       if (!d?.id || recentlyCancelledRef.current.has(d.id)) return;
-      setJobs(j => j.map(x => (x.id === d.id ? { ...x, log: d.text } : x)));
+      setJobs(j =>
+        j.map(x => (x.id === d.id && x.status !== 'paused' ? { ...x, log: d.text } : x))
+      );
     };
     const onQ = (d: any) => {
       if (!d?.id || recentlyCancelledRef.current.has(d.id)) return;
@@ -245,7 +248,9 @@ export function useJobs(hasApi: boolean) {
     const onPaused = (d: any) =>
       setJobs(j => {
         const n = j.map(x =>
-          x.id === d.id ? { ...x, status: 'paused' as const, log: 'Duraklatıldı' } : x
+          x.id === d.id
+            ? { ...x, status: 'paused' as const, speed: '-', eta: '-', log: 'Duraklatıldı' }
+            : x
         );
 
         return n;
@@ -388,6 +393,15 @@ export function useJobs(hasApi: boolean) {
 
   const handleDeleteJob = useCallback(async (job: Job, deleteFromDisk: boolean) => {
     const targetPath = job.filePath || job.opts?.outPath;
+    if (job.status === 'downloading' || job.status === 'queued') {
+      recentlyCancelledRef.current.add(job.id);
+      setTimeout(() => {
+        recentlyCancelledRef.current.delete(job.id);
+      }, 15000);
+      try {
+        await window.api?.cancelDownload?.(job.id);
+      } catch {}
+    }
     try {
       await window.api?.deleteFile?.({ filePath: targetPath, deleteFromDisk, id: job.id });
     } catch {}
