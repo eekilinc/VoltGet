@@ -1,7 +1,13 @@
 import { describe, it, expect } from 'vitest';
 import { buildYtDlpArgs, extractHdFilmEmbedId, buildFfmpegFallbackArgs } from './args.ts';
-import { decodeFfmpegErrorCode, isFfmpegHttpNotFound } from './completion.ts';
-import { isPlayerOrEmbedUrl } from '../utils/playlist.ts';
+import {
+  decodeFfmpegErrorCode,
+  isFfmpegHttpNotFound,
+  shouldDropCookiesRetry,
+  shouldImpersonateRetry,
+} from './completion.ts';
+import { isPlayerOrEmbedUrl, normalizeToMasterPlaylist } from '../utils/playlist.ts';
+import { isHlsUrl } from './url-resolver.ts';
 
 describe('args.ts', () => {
   describe('extractHdFilmEmbedId', () => {
@@ -167,6 +173,39 @@ describe('args.ts', () => {
       });
       expect(res.args).toContain('Referer:https://www.hdfilmcehennemi.is/rplayer/xyz');
       expect(res.args).toContain('Origin:https://www.hdfilmcehennemi.is');
+    });
+
+    it('preserves signed verify= manifest URLs (fastplay.mom) and applies MDM impersonate/noCookies/browser UA', () => {
+      const signed =
+        'https://fastplay.mom/manifests/Mu4wCENMkFG3/master.txt?verify=1797876000-abc%3D';
+      expect(normalizeToMasterPlaylist(signed)).toBe(signed);
+      expect(isHlsUrl(signed)).toBe(true);
+
+      const res = buildYtDlpArgs({
+        finalUrl: signed,
+        userAgent: 'Mozilla/5.0 CustomBrowser/135.0',
+        referer: 'https://fastplay.mom/embed/Mu4wCENMkFG3',
+        impersonate: true,
+        noCookies: true,
+        speedLimitKB: 0,
+        isYouTube: false,
+      });
+      expect(res.args).toContain('--impersonate');
+      expect(res.args).toContain('chrome');
+      expect(res.args).toContain('--no-cookies-from-browser');
+
+      const ffArgs = buildFfmpegFallbackArgs(
+        signed,
+        {
+          userAgent: 'Mozilla/5.0 CustomBrowser/135.0',
+          referer: 'https://fastplay.mom/embed/Mu4wCENMkFG3',
+        },
+        '/tmp/out.mp4'
+      );
+      expect(ffArgs).not.toContain('-extension_picky');
+      expect(ffArgs[ffArgs.indexOf('-headers') + 1]).toContain('CustomBrowser/135.0');
+      expect(shouldImpersonateRetry('ERROR: HTTP Error 403: Forbidden (Cloudflare)')).toBe(true);
+      expect(shouldDropCookiesRetry(true, 'ERROR: Requested format is not available')).toBe(true);
     });
   });
 });

@@ -8,6 +8,8 @@ import {
   decodeFfmpegErrorCode,
   findNewestDownload,
   isFfmpegHttpNotFound,
+  shouldDropCookiesRetry,
+  shouldImpersonateRetry,
   shouldRunFfmpegFallback,
 } from '../downloader/completion.js';
 import { parseFfmpegProgressLine, parseYtDlpProgressLine } from '../downloader/progress.js';
@@ -193,6 +195,7 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
       pageUrl: opts.pageUrl,
       referer: opts.referer,
       origin: opts.origin,
+      userAgent: opts.userAgent,
       cookie: opts.cookie,
       speedLimitKB: opts.speedLimitKB ?? appConfig.speedLimitKB,
       isYouTube,
@@ -212,6 +215,8 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
       customUserAgent: opts.customUserAgent || matchedRule?.userAgent || undefined,
       customHeaders: ruleHeaders && Object.keys(ruleHeaders).length ? ruleHeaders : undefined,
       proxyUrl: opts.proxyUrl || matchedRule?.proxyUrl || undefined,
+      impersonate: !!opts.impersonate,
+      noCookies: !!opts.noCookies,
     });
     const args: string[] = built.args;
     const embedId = built.embedId;
@@ -352,6 +357,7 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
     }
 
     let downloadedFilePath = '';
+    let ytDlpStderrTail = '';
 
     proc.stdout?.on('data', (d: Buffer) => {
       if (deps.pausingIds.has(id) || deps.cancelledIds.has(id)) return;
@@ -390,6 +396,7 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
     proc.stderr?.on('data', (d: Buffer) => {
       if (deps.pausingIds.has(id) || deps.cancelledIds.has(id)) return;
       const errText = d.toString();
+      ytDlpStderrTail = (ytDlpStderrTail + errText).slice(-2000);
       log.error('[yt-dlp error output]', { output: errText.slice(0, 300) });
       if (mainWindow && !mainWindow.isDestroyed())
         mainWindow.webContents.send('download-log', { id, text: errText.trim().slice(0, 400) });
@@ -487,6 +494,40 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
         return;
       }
       const failed = (code ?? 1) !== 0;
+      // MDM-tarzı otomatik kurtarma #1: Cloudflare/bot koruması -> --impersonate chrome ile 1 kez tekrar dene
+      if (failed && !opts.impersonate && shouldImpersonateRetry(ytDlpStderrTail)) {
+        log.info('[VoltGet] Cloudflare/403 detected; retrying yt-dlp with --impersonate chrome', {
+          id,
+        });
+        deps.activeDownloads.delete(id);
+        deps.activeOpts.delete(id);
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('download-log', {
+            id,
+            text: '🛡️ Bot koruması algılandı — tarayıcı kimliği (--impersonate chrome) ile yeniden deneniyor...',
+          });
+        }
+        void doStartDownload(id, { ...opts, url: finalUrl, impersonate: true }).catch(e =>
+          log.error('[VoltGet] impersonate retry failed', { error: String(e) })
+        );
+        return;
+      }
+      // MDM-tarzı otomatik kurtarma #2: YouTube oturumlu çerez reddi -> çerezsiz 1 kez tekrar dene
+      if (failed && isYouTube && !opts.noCookies && shouldDropCookiesRetry(true, ytDlpStderrTail)) {
+        log.info('[VoltGet] YouTube refused signed-in cookies; retrying without cookies', { id });
+        deps.activeDownloads.delete(id);
+        deps.activeOpts.delete(id);
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('download-log', {
+            id,
+            text: '🍪 YouTube oturum çerezini reddetti — gizli modda (çerezsiz) yeniden deneniyor...',
+          });
+        }
+        void doStartDownload(id, { ...opts, url: finalUrl, noCookies: true }).catch(e =>
+          log.error('[VoltGet] cookie-less retry failed', { error: String(e) })
+        );
+        return;
+      }
       if (failed && !shouldRunFfmpegFallback(code, isHls)) {
         const scheduled = scheduleRetry(
           id,
@@ -557,6 +598,7 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
             pageUrl: opts.pageUrl,
             referer: opts.referer,
             origin: opts.origin,
+            userAgent: opts.userAgent,
             cookie: opts.cookie,
             embedId,
           },
@@ -752,7 +794,7 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
             if (effectiveCode !== 0) {
               mainWindow.webContents.send('download-error', {
                 id,
-                error: decodeFfmpegErrorCode(effectiveCode, ffStderrTail),
+                error: decodeFfmpegErrorCode(effectiveCode, ffStderrTail, finalUrl),
               });
             }
             mainWindow.webContents.send('download-done', payload);
@@ -767,7 +809,11 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
             };
             if (effectiveCode === 0)
               sendNote('İndirme tamamlandı (VoltGet)', (opts.title || finalUrl).slice(0, 60));
-            else sendNote('İndirme hatası', decodeFfmpegErrorCode(effectiveCode, ffStderrTail));
+            else
+              sendNote(
+                'İndirme hatası',
+                decodeFfmpegErrorCode(effectiveCode, ffStderrTail, finalUrl)
+              );
           } catch {}
           deps.processPending();
         });

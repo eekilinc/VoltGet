@@ -13,6 +13,7 @@ export interface DownloadOptions {
   rawUrl?: string;
   referer?: string;
   origin?: string;
+  userAgent?: string;
   cookie?: string;
   speedLimitKB?: number;
   isHttp?: boolean;

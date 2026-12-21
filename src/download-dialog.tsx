@@ -289,6 +289,7 @@ function DialogApp() {
         pageUrl,
         referer: data.referer || undefined,
         origin: data.origin || undefined,
+        userAgent: data.userAgent || undefined,
         cookie,
         asAudio: isAudioMode,
         formatId: formatToUse,

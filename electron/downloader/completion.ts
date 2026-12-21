@@ -66,16 +66,39 @@ export function buildYtDlpDonePayload(
   };
 }
 
+export function isSignedStreamUrl(url: string): boolean {
+  return /[?&](?:verify|sig|signature|expires|exp|hdnts|hash|token|auth)=/i.test(url || '');
+}
+
+export function shouldImpersonateRetry(stderrTail?: string): boolean {
+  if (!stderrTail) return false;
+  return /impersonat|cloudflare|403:\s*Forbidden|HTTP Error 403|bot check|just a moment/i.test(
+    stderrTail
+  );
+}
+
+export function shouldDropCookiesRetry(isYouTube: boolean, stderrTail?: string): boolean {
+  if (!isYouTube || !stderrTail) return false;
+  return /Requested format is not available|Sign in to confirm|HTTP Error 403|PO Token|bot/i.test(
+    stderrTail
+  );
+}
+
 export function decodeFfmpegErrorCode(
   code: number | null | undefined,
-  stderrTail?: string
+  stderrTail?: string,
+  url?: string
 ): string {
   const raw = typeof code === 'number' ? code : 1;
   // Windows child_process exit code is unsigned 32-bit; convert to signed int32 to match FFmpeg AVERROR
   const signed = raw > 0x7fffffff ? raw - 0x100000000 : raw;
+  const signedHint =
+    url && isSignedStreamUrl(url)
+      ? ' (İmzalı akış token süresi dolmuş veya Referer reddedildi — sayfayı yenileyip tekrar deneyin)'
+      : '';
   const known: Record<number, string> = {
-    [-875574520]: 'HTTP 404 — Video akışı bulunamadı veya link süresi doldu',
-    [-858797304]: 'HTTP 403 — Erişim reddedildi (eksik Referer veya çerez)',
+    [-875574520]: `HTTP 404 — Video akışı bulunamadı veya link süresi doldu${signedHint}`,
+    [-858797304]: `HTTP 403 — Erişim reddedildi${signedHint || ' (eksik Referer veya çerez)'}`,
     [-825242872]: 'HTTP 401 — Yetkisiz erişim (giriş / çerez gerekiyor)',
     [-808465656]: 'HTTP 400 — Geçersiz akış isteği',
     [-1043346680]: 'HTTP 5xx — Sunucu hatası',
@@ -86,7 +109,7 @@ export function decodeFfmpegErrorCode(
 
   if (stderrTail) {
     const httpMatch = stderrTail.match(/(?:Server returned|HTTP error)\s+(\d{3}[^\r\n]*)/i);
-    if (httpMatch) return `HTTP ${httpMatch[1].trim()}`;
+    if (httpMatch) return `HTTP ${httpMatch[1].trim()}${signedHint}`;
     const errLine = stderrTail
       .split(/\r?\n/)
       .map(l => l.trim())

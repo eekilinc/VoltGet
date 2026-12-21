@@ -14,7 +14,7 @@ const ANY_FILE =
 const EXCLUDE =
   /(youtube\.com\/s\/search\/audio|generate_204|google.*\/search|chrome-extension|moz-extension|s\.pinimg|doubleclick|googletag|analytics|collect\?|beacon|\.jpg(\?|$)|image\d+\.jpg|\.png(\?|$)|favicon|\.css(\?|$)|\.js(\?|$)|adservice|ads\.|track|pixel)/i;
 const SITE_CDN =
-  /(playmix|cdnimages|molystream|cehennem|rplayer|rapidrame|closeload|vidmoly|stream\d*|video\d*|hls\d*|master\.(txt|m3u8)|\/hls\/|\/stream\/|\/playlist|\/manifest|googlevideo|manifest\.googlevideo|\.m3u8(\?|$)|\.mpd(\?|$)|videoplayback\?)/i;
+  /(fastplay|playmix|cdnimages|molystream|cehennem|rplayer|rapidrame|closeload|vidmoly|stream\d*|video\d*|hls\d*|master\.(txt|m3u8)|\/manifests?\/|\/hls\/|\/stream\/|\/playlist|\/manifest|googlevideo|manifest\.googlevideo|\.m3u8(\?|$)|\.mpd(\?|$)|videoplayback\?)/i;
 const IGNORED_DOWNLOAD_EXTS =
   /\.(js|mjs|cjs|jsx|ts|tsx|css|scss|less|html|htm|xhtml|php|asp|aspx|jsp|json|xml|map|svg|png|jpg|jpeg|gif|webp|ico|woff|woff2|ttf|eot|otf)($|\?)/i;
 const IGNORED_MIME = /(javascript|ecmascript|css|html|json|xml|image\/|font\/|text\/plain)/i;
@@ -41,8 +41,9 @@ let lastTokenAutoFetchAt = 0;
 const sentUrlCache = new Map();
 const interceptedDownloadUrls = new Map();
 const altBypassState = { lastAt: 0, urls: new Map() };
-const requestHeaderMeta = new Map(); // requestId -> { referer, origin, at }
-const tabMediaMap = new Map(); // tabId -> Array<{ url, rawUrl, type, referer, origin, time }>
+const requestHeaderMeta = new Map(); // requestId -> { referer, origin, cookie, userAgent, at }
+const tabMaybeMap = new Map(); // tabId -> Array<{ url, frameId, mime, meta, time }>
+const tabMediaMap = new Map(); // tabId -> Array<{ url, rawUrl, type, frameId, referer, origin, cookie, userAgent, time }>
 const domainMediaMap = new Map(); // domain -> Array<{ url, type, time }>
 const tabLastDomainMap = new Map(); // tabId -> domain
 const globalMediaHistory = [];
@@ -213,6 +214,10 @@ function detectType(url) {
 
 function normalizeToMasterPlaylist(url) {
   if (!url || typeof url !== 'string') return url;
+  // İmzalı/token'lı manifest URL'lerini (verify=, token=, sig=, expires=, key=) ASLA bozma!
+  if (/[?&](?:verify|token|sig|signature|expires|exp|hdnts|hash|auth)=/i.test(url)) {
+    return url;
+  }
   if (/molystream\.org\/embed\/([a-zA-Z0-9_-]+)($|\?)/i.test(url)) {
     return url.replace(
       /molystream\.org\/embed\/([a-zA-Z0-9_-]+)($|\?)/i,
@@ -529,23 +534,25 @@ async function sendToVoltGet(data, opts = {}) {
     if (!opts.force && !shouldSend(data.url, data.pageUrl)) return { ok: false, reason: 'deduped' };
   }
 
-  let cookieHeader = '';
-  try {
-    const isYouTube =
-      (data.url && /youtube\.com|youtu\.be|googlevideo\.com/i.test(data.url)) ||
-      (data.pageUrl && /youtube\.com|youtu\.be/i.test(data.pageUrl));
-    if (!isYouTube) {
-      const cookies = await chrome.cookies.getAll({ domain: new URL(data.url).hostname });
-      if (cookies?.length) {
-        cookieHeader = cookies.map(c => `${c.name}=${c.value}`).join('; ');
-      } else if (data.pageUrl) {
-        const pageCookies = await chrome.cookies.getAll({ url: data.pageUrl });
-        if (pageCookies?.length) {
-          cookieHeader = pageCookies.map(c => `${c.name}=${c.value}`).join('; ');
+  let cookieHeader = typeof data.cookie === 'string' && data.cookie ? data.cookie : '';
+  if (!cookieHeader) {
+    try {
+      const isYouTube =
+        (data.url && /youtube\.com|youtu\.be|googlevideo\.com/i.test(data.url)) ||
+        (data.pageUrl && /youtube\.com|youtu\.be/i.test(data.pageUrl));
+      if (!isYouTube) {
+        const cookies = await chrome.cookies.getAll({ domain: new URL(data.url).hostname });
+        if (cookies?.length) {
+          cookieHeader = cookies.map(c => `${c.name}=${c.value}`).join('; ');
+        } else if (data.pageUrl) {
+          const pageCookies = await chrome.cookies.getAll({ url: data.pageUrl });
+          if (pageCookies?.length) {
+            cookieHeader = pageCookies.map(c => `${c.name}=${c.value}`).join('; ');
+          }
         }
       }
-    }
-  } catch {}
+    } catch {}
+  }
 
   const safePageUrl =
     typeof data.pageUrl === 'string' && /^https?:\/\//i.test(data.pageUrl) ? data.pageUrl : '';
@@ -555,12 +562,19 @@ async function sendToVoltGet(data, opts = {}) {
       : undefined;
   const safeOrigin =
     typeof data.origin === 'string' && /^https?:\/\//i.test(data.origin) ? data.origin : undefined;
+  const safeUserAgent =
+    typeof data.userAgent === 'string' && data.userAgent.trim()
+      ? data.userAgent.trim()
+      : typeof navigator !== 'undefined' && navigator.userAgent
+        ? navigator.userAgent
+        : undefined;
   const payload = {
     url: data.url,
     rawUrl: typeof rawUrl === 'string' && /^https?:\/\//i.test(rawUrl) ? rawUrl : undefined,
     pageUrl: safePageUrl,
     referer: safeReferer,
     origin: safeOrigin,
+    userAgent: safeUserAgent,
     title: typeof data.title === 'string' ? data.title : undefined,
     filename: typeof data.filename === 'string' ? data.filename : undefined,
     type: typeof data.type === 'string' ? data.type : detectType(data.url),
@@ -756,12 +770,20 @@ function recordSniffedNetworkMedia(details, detectedType, headerMeta, isMediaFla
         return '';
       }
     })();
+  const cookie = headerMeta?.cookie || '';
+  const userAgent =
+    headerMeta?.userAgent ||
+    (typeof navigator !== 'undefined' && navigator.userAgent ? navigator.userAgent : '');
+  const frameId = typeof details.frameId === 'number' ? details.frameId : 0;
   const mediaEntry = {
     url: normalizedUrl,
     rawUrl,
     type: detectedType,
+    frameId,
     referer,
     origin,
+    cookie,
+    userAgent,
     time: Date.now(),
   };
 
@@ -809,6 +831,8 @@ function recordSniffedNetworkMedia(details, detectedType, headerMeta, isMediaFla
           rawUrl,
           referer,
           origin,
+          cookie,
+          userAgent,
           type: detectedType,
           pageUrl,
           title: tab?.title || '',
@@ -819,35 +843,110 @@ function recordSniffedNetworkMedia(details, detectedType, headerMeta, isMediaFla
   }
 }
 
-// 1. İstek başlıklarından gerçek Referer / Origin bilgisini yakala (iframe/embed CDN'leri için kritik!)
+// MDM tekniği: text/plain veya octet-stream manifest adaylarının ilk 4 KB'ını okuyup #EXTM3U / <MPD doğrula
+async function sniffManifestKind(url) {
+  let reader = null;
+  try {
+    const r = await fetchWithTimeout(url, { credentials: 'include' }, 4500);
+    if (!r.ok) return '';
+    if (!r.body || !r.body.getReader) {
+      const txt = (await r.text())
+        .slice(0, 4096)
+        .replace(/^\uFEFF/, '')
+        .trimStart();
+      if (txt.startsWith('#EXTM3U')) return 'm3u8';
+      if (/<MPD[\s>]/i.test(txt)) return 'mpd';
+      return '';
+    }
+    reader = r.body.getReader();
+    const dec = new TextDecoder();
+    let text = '';
+    while (text.length < 4096) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      text += dec.decode(value, { stream: true });
+    }
+    const clean = text.replace(/^\uFEFF/, '').trimStart();
+    if (clean.startsWith('#EXTM3U')) return 'm3u8';
+    if (/<MPD[\s>]/i.test(clean)) return 'mpd';
+    return '';
+  } catch {
+    return '';
+  } finally {
+    if (reader) {
+      try {
+        await reader.cancel();
+      } catch {}
+    }
+  }
+}
+
+async function sniffTabMaybeManifests(tabId, preferredFrameId) {
+  if (typeof tabId !== 'number' || tabId < 0) return;
+  const list = tabMaybeMap.get(tabId);
+  if (!list || !list.length) return;
+  const candidates = list.slice(0, 8);
+  tabMaybeMap.set(tabId, list.slice(8));
+  // Önce tıklanan iframe'in adaylarını kontrol et
+  candidates.sort((a, b) => {
+    const am = a.frameId === preferredFrameId ? 0 : 1;
+    const bm = b.frameId === preferredFrameId ? 0 : 1;
+    return am - bm;
+  });
+  await Promise.all(
+    candidates.map(async cand => {
+      const kind = await sniffManifestKind(cand.url);
+      if (kind) {
+        recordSniffedNetworkMedia(
+          { url: cand.url, tabId, frameId: cand.frameId, initiator: cand.initiator },
+          kind,
+          cand.meta,
+          true
+        );
+      }
+    })
+  );
+}
+
+// 1. MDM tekniği: onSendHeaders ile tarayıcının tam gönderdiği Referer, Origin, Cookie (partitioned dahil!) ve User-Agent'ı yakala
 try {
   const onSendHeaders = details => {
     if (!settingsCache.captureEnabled) return;
     if (!details.requestId || !Array.isArray(details.requestHeaders)) return;
     let referer = '';
     let origin = '';
+    let cookie = '';
+    let userAgent = '';
     for (const h of details.requestHeaders) {
       const n = (h.name || '').toLowerCase();
       if (n === 'referer') referer = h.value || '';
       else if (n === 'origin') origin = h.value || '';
+      else if (n === 'cookie') cookie = h.value || '';
+      else if (n === 'user-agent') userAgent = h.value || '';
     }
-    if (referer || origin) {
-      requestHeaderMeta.set(details.requestId, { referer, origin, at: Date.now() });
-      if (requestHeaderMeta.size > 400) {
+    if (referer || origin || cookie || userAgent) {
+      requestHeaderMeta.delete(details.requestId);
+      requestHeaderMeta.set(details.requestId, {
+        referer,
+        origin,
+        cookie,
+        userAgent,
+        at: Date.now(),
+      });
+      if (requestHeaderMeta.size > 512) {
         const firstKey = requestHeaderMeta.keys().next().value;
         if (firstKey) requestHeaderMeta.delete(firstKey);
       }
     }
   };
+  const headerHook = chrome.webRequest.onSendHeaders || chrome.webRequest.onBeforeSendHeaders;
   try {
-    chrome.webRequest.onBeforeSendHeaders.addListener(onSendHeaders, { urls: ['<all_urls>'] }, [
+    headerHook.addListener(onSendHeaders, { urls: ['<all_urls>'] }, [
       'requestHeaders',
       'extraHeaders',
     ]);
   } catch {
-    chrome.webRequest.onBeforeSendHeaders.addListener(onSendHeaders, { urls: ['<all_urls>'] }, [
-      'requestHeaders',
-    ]);
+    headerHook.addListener(onSendHeaders, { urls: ['<all_urls>'] }, ['requestHeaders']);
   }
 } catch {}
 
@@ -877,7 +976,7 @@ chrome.webRequest.onBeforeRequest.addListener(
   { urls: ['<all_urls>'] }
 );
 
-// 3. MIME Content-Type tabanlı akış yakalama (uzantısız/gizlenmiş HLS/DASH/MP4 CDN adresleri için!)
+// 3. MIME Content-Type tabanlı akış yakalama + gizli text/plain (.txt) manifest aday kaydı
 try {
   chrome.webRequest.onHeadersReceived.addListener(
     details => {
@@ -895,6 +994,7 @@ try {
       }
       if (!contentType) return;
 
+      const meta = requestHeaderMeta.get(details.requestId);
       let detectedType = '';
       if (
         contentType.includes('application/vnd.apple.mpegurl') ||
@@ -916,10 +1016,38 @@ try {
           : contentType.includes('matroska')
             ? 'mkv'
             : 'mp4';
+      } else if (
+        details.tabId >= 0 &&
+        (details.type === 'xmlhttprequest' || details.type === 'other') &&
+        (contentType.includes('text/plain') ||
+          contentType.includes('application/octet-stream') ||
+          contentType.includes('text/xml')) &&
+        contentLength > 0 &&
+        contentLength < 512_000 &&
+        details.statusCode !== 206
+      ) {
+        // Olası gizli HLS/DASH manifest (örn. fastplay.mom/.../master.txt?verify=...) -> maybe listesine kaydet
+        const existing = tabMaybeMap.get(details.tabId) || [];
+        if (!existing.some(m => m.url === details.url)) {
+          tabMaybeMap.set(
+            details.tabId,
+            [
+              {
+                url: details.url,
+                frameId: typeof details.frameId === 'number' ? details.frameId : 0,
+                mime: contentType,
+                initiator: details.initiator || '',
+                meta,
+                time: Date.now(),
+              },
+              ...existing,
+            ].slice(0, 15)
+          );
+        }
+        return;
       }
 
       if (!detectedType) return;
-      const meta = requestHeaderMeta.get(details.requestId);
       recordSniffedNetworkMedia(details, detectedType, meta, true);
     },
     { urls: ['<all_urls>'] },
@@ -927,8 +1055,15 @@ try {
   );
 } catch {}
 
-function pickBestStreamFromList(list) {
+function pickBestStreamFromList(list, preferredFrameId) {
   if (!list || !list.length) return null;
+  if (typeof preferredFrameId === 'number' && preferredFrameId > 0) {
+    const frameList = list.filter(x => x.frameId === preferredFrameId);
+    if (frameList.length > 0) {
+      const frameBest = pickBestStreamFromList(frameList, -1);
+      if (frameBest) return frameBest;
+    }
+  }
   const master = list.find(x => /master\.(txt|m3u8)|manifest\.mpd|\/q\/\d+/i.test(x.url));
   if (master) return master;
   const mimeM3u8 = list.find(x => x.type === 'm3u8' && !/(?:_aud|audio|tracks-a)/i.test(x.url));
@@ -1123,18 +1258,24 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     (async () => {
       try {
         const tabId = sender?.tab?.id;
+        const frameId = typeof sender?.frameId === 'number' ? sender.frameId : -1;
         const pageUrl = msg.pageUrl || sender?.tab?.url || '';
         const dom = cleanDomain(pageUrl);
         let candidate = null;
         if (tabId != null) {
-          const list = await getTabMedia(tabId);
-          candidate = pickBestStreamFromList(list);
+          let list = await getTabMedia(tabId);
+          candidate = pickBestStreamFromList(list, frameId);
+          if (!candidate) {
+            await sniffTabMaybeManifests(tabId, frameId);
+            list = await getTabMedia(tabId);
+            candidate = pickBestStreamFromList(list, frameId);
+          }
         }
         if (!candidate && dom && domainMediaMap.has(dom)) {
-          candidate = pickBestStreamFromList(domainMediaMap.get(dom));
+          candidate = pickBestStreamFromList(domainMediaMap.get(dom), frameId);
         }
         if (!candidate && globalMediaHistory.length) {
-          candidate = pickBestStreamFromList(globalMediaHistory);
+          candidate = pickBestStreamFromList(globalMediaHistory, frameId);
         }
         if (!candidate && lastSniffedStream && Date.now() - lastSniffedStream.time < 300000) {
           candidate = lastSniffedStream;
@@ -1283,13 +1424,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           (payload.url || '').includes('/q/');
         if (!isVideoPortal && !isDirectMedia) {
           const tabId = sender?.tab?.id;
+          const frameId = typeof sender?.frameId === 'number' ? sender.frameId : -1;
           const dom = cleanDomain(payload.pageUrl || sender?.tab?.url || '');
           let candidate = null;
           if (tabId != null) {
-            candidate = pickBestStreamFromList(await getTabMedia(tabId));
+            candidate = pickBestStreamFromList(await getTabMedia(tabId), frameId);
+            if (!candidate) {
+              await sniffTabMaybeManifests(tabId, frameId);
+              candidate = pickBestStreamFromList(await getTabMedia(tabId), frameId);
+            }
           }
           if (!candidate && dom && domainMediaMap.has(dom)) {
-            candidate = pickBestStreamFromList(domainMediaMap.get(dom));
+            candidate = pickBestStreamFromList(domainMediaMap.get(dom), frameId);
           }
           if (!candidate && lastSniffedStream && Date.now() - lastSniffedStream.time < 300000) {
             candidate = lastSniffedStream;
@@ -1299,19 +1445,26 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             payload.url = candidate.url;
             if (candidate.referer && !payload.referer) payload.referer = candidate.referer;
             if (candidate.origin && !payload.origin) payload.origin = candidate.origin;
+            if (candidate.cookie && !payload.cookie) payload.cookie = candidate.cookie;
+            if (candidate.userAgent && !payload.userAgent) payload.userAgent = candidate.userAgent;
           }
         }
         payload.rawUrl = payload.rawUrl || payload.url || '';
         payload.url = normalizeToMasterPlaylist(payload.url || '');
-        try {
-          const cookieTarget = payload.pageUrl || payload.url;
-          if (cookieTarget && chrome.cookies?.getAll) {
-            const cookies = await chrome.cookies.getAll({ url: cookieTarget });
-            if (Array.isArray(cookies) && cookies.length > 0) {
-              payload.cookie = cookies.map(c => `${c.name}=${c.value}`).join('; ');
+        if (!payload.userAgent && typeof navigator !== 'undefined' && navigator.userAgent) {
+          payload.userAgent = navigator.userAgent;
+        }
+        if (!payload.cookie) {
+          try {
+            const cookieTarget = payload.pageUrl || payload.url;
+            if (cookieTarget && chrome.cookies?.getAll) {
+              const cookies = await chrome.cookies.getAll({ url: cookieTarget });
+              if (Array.isArray(cookies) && cookies.length > 0) {
+                payload.cookie = cookies.map(c => `${c.name}=${c.value}`).join('; ');
+              }
             }
-          }
-        } catch {}
+          } catch {}
+        }
         const r = await fetchWithTimeout(
           `${DESKTOP_HOST}/quick-download`,
           {

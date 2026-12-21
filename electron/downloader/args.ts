@@ -5,6 +5,7 @@ export interface YtDlpArgsInput {
   pageUrl?: string;
   referer?: string;
   origin?: string;
+  userAgent?: string;
   cookie?: string;
   speedLimitKB: number;
   isYouTube: boolean;
@@ -21,7 +22,12 @@ export interface YtDlpArgsInput {
   customUserAgent?: string;
   customHeaders?: Record<string, string>;
   proxyUrl?: string;
+  impersonate?: boolean;
+  noCookies?: boolean;
 }
+
+const DEFAULT_BROWSER_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
 
 export function extractHdFilmEmbedId(
   finalUrl: string,
@@ -54,6 +60,7 @@ export function buildYtDlpArgs(input: YtDlpArgsInput): {
     pageUrl,
     referer,
     origin,
+    userAgent,
     cookie,
     speedLimitKB,
     isYouTube,
@@ -70,6 +77,8 @@ export function buildYtDlpArgs(input: YtDlpArgsInput): {
     customUserAgent,
     customHeaders,
     proxyUrl,
+    impersonate,
+    noCookies,
   } = input;
   const isHls = isHlsUrl(finalUrl);
   const isVideoPlatform = isVideoPlatformUrl(finalUrl, pageUrl);
@@ -87,8 +96,13 @@ export function buildYtDlpArgs(input: YtDlpArgsInput): {
   if (speedLimitKB > 0) args.push('--limit-rate', `${speedLimitKB}K`);
   if (username) args.push('--username', username);
   if (password) args.push('--password', password);
-  if (cookiesFromBrowser && cookiesFromBrowser !== 'none') {
+  if (noCookies) {
+    args.push('--no-cookies-from-browser');
+  } else if (cookiesFromBrowser && cookiesFromBrowser !== 'none') {
     args.push('--cookies-from-browser', cookiesFromBrowser);
+  }
+  if (impersonate) {
+    args.push('--impersonate', 'chrome');
   }
   if (proxyUrl && proxyUrl.trim()) {
     args.push('--proxy', proxyUrl.trim());
@@ -190,13 +204,10 @@ export function buildYtDlpArgs(input: YtDlpArgsInput): {
 
   if (customUserAgent && customUserAgent.trim()) {
     args.push('--add-header', `User-Agent:${customUserAgent.trim()}`);
-  } else if (!isYouTube) {
-    args.push(
-      '--add-header',
-      'User-Agent:Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-    );
+  } else if (!isYouTube && !impersonate) {
+    args.push('--add-header', `User-Agent:${userAgent?.trim() || DEFAULT_BROWSER_UA}`);
   }
-  if (!isYouTube && cookie) {
+  if (!isYouTube && !noCookies && cookie) {
     args.push('--add-header', `Cookie:${cookie}`);
   }
   if (customHeaders) {
@@ -209,11 +220,17 @@ export function buildYtDlpArgs(input: YtDlpArgsInput): {
 
 export function buildFfmpegFallbackArgs(
   finalUrl: string,
-  opts: { pageUrl?: string; referer?: string; origin?: string; cookie?: string; embedId?: string },
+  opts: {
+    pageUrl?: string;
+    referer?: string;
+    origin?: string;
+    userAgent?: string;
+    cookie?: string;
+    embedId?: string;
+  },
   tempOut: string
 ): string[] {
-  let headers =
-    'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36\r\n';
+  let headers = `User-Agent: ${opts.userAgent?.trim() || DEFAULT_BROWSER_UA}\r\n`;
   if (opts.referer) {
     headers += `Referer: ${opts.referer}\r\n`;
     try {
@@ -240,7 +257,7 @@ export function buildFfmpegFallbackArgs(
     'ALL',
     '-allowed_extensions',
     'ALL',
-    '-extension_picky',
+    '-http_persistent',
     '0',
     '-reconnect',
     '1',

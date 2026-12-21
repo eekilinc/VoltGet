@@ -96,6 +96,8 @@ export function isHlsUrl(finalUrl: string): boolean {
     finalUrl.includes('.m3u8') ||
     finalUrl.includes('master.txt') ||
     finalUrl.includes('/hls/') ||
+    finalUrl.includes('/manifests/') ||
+    finalUrl.includes('fastplay') ||
     finalUrl.includes('playmix') ||
     finalUrl.includes('cdnimages') ||
     finalUrl.includes('/q/') ||

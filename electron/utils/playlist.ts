@@ -1,5 +1,9 @@
 export function normalizeToMasterPlaylist(url: string): string {
   if (!url || typeof url !== 'string') return url;
+  // İmzalı/süreli token taşıyan manifest URL'lerini (verify=, sig=, expires=, hdnts=, auth=) ASLA bozma!
+  if (/[?&](?:verify|sig|signature|expires|exp|hdnts|hash|auth)=/i.test(url)) {
+    return url;
+  }
   if (/(?:https?:\/\/)?molystream\.org\/embed\/([a-zA-Z0-9_-]+)($|\?)/i.test(url)) {
     return url.replace(
       /(?:https?:\/\/)?molystream\.org\/embed\/([a-zA-Z0-9_-]+)($|\?)/i,
