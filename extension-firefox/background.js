@@ -1438,10 +1438,23 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           /\.(m3u8|mpd|mp4|webm|mkv|avi|mp3|m4a)($|\?)/i.test(payload.url || '') ||
           (payload.url || '').includes('master.txt') ||
           (payload.url || '').includes('/q/');
+        const tabId = sender?.tab?.id;
+        const frameId = typeof sender?.frameId === 'number' ? sender.frameId : -1;
+        const dom = cleanDomain(payload.pageUrl || sender?.tab?.url || '');
+        const findCapturedMeta = async targetUrl => {
+          const allLists = [];
+          if (tabId != null) allLists.push(await getTabMedia(tabId));
+          if (dom && domainMediaMap.has(dom)) allLists.push(domainMediaMap.get(dom));
+          allLists.push(globalMediaHistory);
+          if (targetUrl) {
+            for (const list of allLists) {
+              const exact = (list || []).find(x => x.url === targetUrl || x.rawUrl === targetUrl);
+              if (exact) return exact;
+            }
+          }
+          return null;
+        };
         if (!isVideoPortal && !isDirectMedia) {
-          const tabId = sender?.tab?.id;
-          const frameId = typeof sender?.frameId === 'number' ? sender.frameId : -1;
-          const dom = cleanDomain(payload.pageUrl || sender?.tab?.url || '');
           let candidate = null;
           if (tabId != null) {
             candidate = pickBestStreamFromList(await getTabMedia(tabId), frameId);
@@ -1459,10 +1472,21 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           if (candidate?.url) {
             payload.rawUrl = candidate.rawUrl || candidate.url;
             payload.url = candidate.url;
+            if (candidate.type && !payload.type) payload.type = candidate.type;
             if (candidate.referer && !payload.referer) payload.referer = candidate.referer;
             if (candidate.origin && !payload.origin) payload.origin = candidate.origin;
             if (candidate.cookie && !payload.cookie) payload.cookie = candidate.cookie;
             if (candidate.userAgent && !payload.userAgent) payload.userAgent = candidate.userAgent;
+          }
+        } else if (!isVideoPortal && payload.url && (!payload.referer || !payload.cookie)) {
+          const exact = await findCapturedMeta(payload.url);
+          if (exact) {
+            if (exact.rawUrl && !payload.rawUrl) payload.rawUrl = exact.rawUrl;
+            if (exact.type && !payload.type) payload.type = exact.type;
+            if (exact.referer && !payload.referer) payload.referer = exact.referer;
+            if (exact.origin && !payload.origin) payload.origin = exact.origin;
+            if (exact.cookie && !payload.cookie) payload.cookie = exact.cookie;
+            if (exact.userAgent && !payload.userAgent) payload.userAgent = exact.userAgent;
           }
         }
         payload.rawUrl = payload.rawUrl || payload.url || '';
@@ -1472,11 +1496,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
         if (!payload.cookie) {
           try {
-            const cookieTarget = payload.pageUrl || payload.url;
-            if (cookieTarget && chrome.cookies?.getAll) {
-              const cookies = await chrome.cookies.getAll({ url: cookieTarget });
-              if (Array.isArray(cookies) && cookies.length > 0) {
-                payload.cookie = cookies.map(c => `${c.name}=${c.value}`).join('; ');
+            if (chrome.cookies?.getAll) {
+              const cookieTargets = [payload.url, payload.pageUrl].filter(
+                u => typeof u === 'string' && /^https?:\/\//i.test(u)
+              );
+              for (const cookieTarget of cookieTargets) {
+                const cookies = await chrome.cookies.getAll({ url: cookieTarget });
+                if (Array.isArray(cookies) && cookies.length > 0) {
+                  payload.cookie = cookies.map(c => `${c.name}=${c.value}`).join('; ');
+                  break;
+                }
               }
             }
           } catch {}
@@ -1532,9 +1561,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           /\.(m3u8|mpd|mp4|webm|mkv|avi|mp3|m4a)($|\?)/i.test(downloadData.url || '') ||
           (downloadData.url || '').includes('master.txt') ||
           (downloadData.url || '').includes('/q/');
+        const tabId = sender?.tab?.id;
+        const dom = cleanDomain(downloadData.pageUrl || '');
         if (!isVideoPortal && !isDirectMedia) {
-          const tabId = sender?.tab?.id;
-          const dom = cleanDomain(downloadData.pageUrl || '');
           let candidate = null;
           if (tabId != null) {
             candidate = pickBestStreamFromList(await getTabMedia(tabId));
@@ -1555,6 +1584,29 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             if (candidate.referer && !downloadData.referer)
               downloadData.referer = candidate.referer;
             if (candidate.origin && !downloadData.origin) downloadData.origin = candidate.origin;
+            if (candidate.cookie && !downloadData.cookie) downloadData.cookie = candidate.cookie;
+            if (candidate.userAgent && !downloadData.userAgent)
+              downloadData.userAgent = candidate.userAgent;
+          }
+        } else if (
+          !isVideoPortal &&
+          downloadData.url &&
+          (!downloadData.referer || !downloadData.cookie)
+        ) {
+          const pool = [
+            ...(tabId != null ? await getTabMedia(tabId) : []),
+            ...(dom && domainMediaMap.has(dom) ? domainMediaMap.get(dom) : []),
+            ...globalMediaHistory,
+          ];
+          const exact = pool.find(x => x.url === downloadData.url || x.rawUrl === downloadData.url);
+          if (exact) {
+            if (exact.rawUrl && !downloadData.rawUrl) downloadData.rawUrl = exact.rawUrl;
+            if (exact.type && !downloadData.type) downloadData.type = exact.type;
+            if (exact.referer && !downloadData.referer) downloadData.referer = exact.referer;
+            if (exact.origin && !downloadData.origin) downloadData.origin = exact.origin;
+            if (exact.cookie && !downloadData.cookie) downloadData.cookie = exact.cookie;
+            if (exact.userAgent && !downloadData.userAgent)
+              downloadData.userAgent = exact.userAgent;
           }
         }
         const res = await sendToVoltGet(downloadData, { force: true, userInitiated: true });

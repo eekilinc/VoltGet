@@ -67,15 +67,27 @@ function parseAttributes(line: string): Record<string, string> {
   return out;
 }
 
+function sameRegistrableSite(hostA: string, hostB: string): boolean {
+  const a = hostA.toLowerCase().replace(/^www\./, '');
+  const b = hostB.toLowerCase().replace(/^www\./, '');
+  if (a === b) return true;
+  const pa = a.split('.');
+  const pb = b.split('.');
+  if (pa.length >= 2 && pb.length >= 2) {
+    return pa.slice(-2).join('.') === pb.slice(-2).join('.');
+  }
+  return false;
+}
+
 function resolveWithInheritedQuery(uri: string, baseUrl: string): string {
   const resolved = new URL(uri.trim(), baseUrl);
   try {
     const base = new URL(baseUrl);
-    // Bazı CDN'ler (örn. fastplay.mom ?verify=...) alt listelerde göreli yol verir ama query'yi miras ister
+    // Bazı CDN'ler (örn. fastplay.mom ?verify=...) alt listelerde göreli yol veya alt alan adı verir ama query'yi miras ister
     if (
       !resolved.search &&
       base.search &&
-      resolved.origin === base.origin &&
+      sameRegistrableSite(resolved.hostname, base.hostname) &&
       /[?&](?:verify|token|sig|expires|hdnts|auth)=/i.test(base.search)
     ) {
       resolved.search = base.search;
@@ -326,9 +338,51 @@ export async function downloadHlsNative(opts: NativeHlsDownloadOptions): Promise
   const headers: Record<string, string> = { ...opts.headers };
 
   await fs.promises.mkdir(opts.tempDir, { recursive: true });
-  opts.onLog?.('🌐 Chromium TLS (Native HLS) ile akış manifesti okunuyor...');
+  opts.onLog?.('🌐 Native HLS motoru ile akış manifesti okunuyor...');
 
-  const firstBuf = await fetchBufferWithRetry(fetchFn, opts.url, headers, opts.signal, 1);
+  let firstBuf: Buffer;
+  try {
+    firstBuf = await fetchBufferWithRetry(fetchFn, opts.url, headers, opts.signal, 1);
+  } catch (firstErr: any) {
+    const msg = String(firstErr?.message || firstErr);
+    if (opts.signal?.aborted || !/HTTP\s+(403|404)/i.test(msg)) {
+      throw firstErr;
+    }
+    // Bazı oynatıcılar (örn. fastplay.mom) kendi origin'ini Referer ister veya harici Origin başlığını reddeder
+    const targetOrigin = (() => {
+      try {
+        return new URL(opts.url).origin;
+      } catch {
+        return '';
+      }
+    })();
+    const retryVariants: Array<Record<string, string>> = [];
+    if (targetOrigin) {
+      const altSameOrigin: Record<string, string> = { ...headers, Referer: targetOrigin + '/' };
+      delete altSameOrigin.Origin;
+      retryVariants.push(altSameOrigin);
+      retryVariants.push({ ...headers, Referer: targetOrigin + '/', Origin: targetOrigin });
+    }
+    if (headers.Origin) {
+      const altNoOrigin: Record<string, string> = { ...headers };
+      delete altNoOrigin.Origin;
+      retryVariants.push(altNoOrigin);
+    }
+    let recovered: Buffer | null = null;
+    for (const altHeaders of retryVariants) {
+      try {
+        recovered = await fetchBufferWithRetry(fetchFn, opts.url, altHeaders, opts.signal, 0);
+        Object.keys(headers).forEach(k => delete headers[k]);
+        Object.assign(headers, altHeaders);
+        opts.onLog?.('🔄 Alternatif Referer/Origin profiliyle akış manifesti doğrulandı');
+        break;
+      } catch (e: any) {
+        if (opts.signal?.aborted) throw e;
+      }
+    }
+    if (!recovered) throw firstErr;
+    firstBuf = recovered;
+  }
   let playlistText = firstBuf.toString('utf8');
   let playlistUrl = opts.url;
 

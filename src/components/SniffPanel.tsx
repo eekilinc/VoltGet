@@ -8,8 +8,13 @@ import { Puzzle, Radio } from './icons';
 
 type Sniff = {
   url: string;
+  rawUrl?: string;
   type: string;
   pageUrl: string;
+  referer?: string;
+  origin?: string;
+  cookie?: string;
+  userAgent?: string;
   time: string;
   filename?: string;
   sniffId?: string;
@@ -155,8 +160,13 @@ export default function SniffPanel({
         return [
           {
             url: d.url,
+            rawUrl: d.rawUrl,
             type: d.type || 'media',
             pageUrl: d.pageUrl || '',
+            referer: d.referer,
+            origin: d.origin,
+            cookie: d.cookie,
+            userAgent: d.userAgent,
             time: d.time || new Date().toLocaleTimeString(),
             filename: d.filename,
             sniffId: d.sniffId,
@@ -205,16 +215,28 @@ export default function SniffPanel({
       } else if (isHlsMaster(it.url)) {
         await onDirectDownload({
           url: target,
+          rawUrl: it.rawUrl || target,
+          type: it.type,
           outDir,
           pageUrl: it.pageUrl,
+          referer: it.referer,
+          origin: it.origin,
+          cookie: it.cookie,
+          userAgent: it.userAgent,
           filename: it.filename || undefined,
           title: short(it.pageUrl || target),
         });
       } else {
         await onStartDownload({
           url: target,
+          rawUrl: it.rawUrl || target,
+          type: it.type,
           outDir,
           pageUrl: it.pageUrl,
+          referer: it.referer,
+          origin: it.origin,
+          cookie: it.cookie,
+          userAgent: it.userAgent,
           title: short(it.pageUrl || target),
         });
       }
@@ -245,10 +267,16 @@ export default function SniffPanel({
     const target = isDirectChunk(it.url) && it.pageUrl ? it.pageUrl : it.url;
     await onStartDownload({
       url: target,
+      rawUrl: it.rawUrl || target,
+      type: it.type,
       outDir,
       formatId: asAudio ? undefined : formatId,
       asAudio,
       pageUrl: it.pageUrl,
+      referer: it.referer,
+      origin: it.origin,
+      cookie: it.cookie,
+      userAgent: it.userAgent,
       title: infos[items.indexOf(it)]?.title || short(target),
     });
   }

@@ -153,4 +153,52 @@ describe('hlsNative (Chromium-TLS Native HLS Downloader)', () => {
     const assembled = fs.readFileSync(result.filePath);
     expect(assembled.equals(Buffer.concat([seg0Ts, seg1Ts]))).toBe(true);
   });
+
+  it('recovers automatically with same-origin Referer when CDN rejects cross-origin Referer with 404', async () => {
+    const segTs = makeValidTsPacket(3, 0x55);
+    const server = http.createServer((req, res) => {
+      const expectedRef = `http://127.0.0.1:${(server.address() as import('net').AddressInfo).port}/`;
+      if (req.headers.referer !== expectedRef) {
+        res.writeHead(404);
+        res.end('Not found');
+        return;
+      }
+      if (req.url === '/manifests/vid/master.txt?verify=fresh1') {
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end('#EXTM3U\n#EXTINF:4,\nseg0.ts\n#EXT-X-ENDLIST\n');
+        return;
+      }
+      if (req.url === '/manifests/vid/seg0.ts?verify=fresh1') {
+        res.writeHead(200, { 'Content-Type': 'video/mp2t' });
+        res.end(segTs);
+        return;
+      }
+      res.writeHead(404);
+      res.end('Not found');
+    });
+    server.listen(0, '127.0.0.1');
+    cleanups.push(() => {
+      server.closeAllConnections();
+      server.close();
+    });
+    await once(server, 'listening');
+    const port = (server.address() as import('net').AddressInfo).port;
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vg-hls-rec-'));
+    cleanups.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    const outPath = path.join(tmpDir, 'recovered.mp4');
+
+    const result = await downloadHlsNative({
+      url: `http://127.0.0.1:${port}/manifests/vid/master.txt?verify=fresh1`,
+      outPath,
+      tempDir: path.join(tmpDir, 'tmp'),
+      headers: {
+        Referer: 'https://wrong-parent-site.example/',
+        Origin: 'https://wrong-parent-site.example',
+      },
+      isFfmpegOk: false,
+    });
+    expect(result.segmentsCount).toBe(1);
+    expect(fs.readFileSync(result.filePath).equals(segTs)).toBe(true);
+  });
 });

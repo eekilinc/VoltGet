@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from 'child_process';
-import { net, Notification, type BrowserWindow } from 'electron';
+import { Notification, type BrowserWindow } from 'electron';
 import fs from 'fs';
 import path from 'path';
 import {
@@ -176,7 +176,7 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
     const outDir = deps.getSiteFolder(baseOut, finalUrl, opts.filename || opts.title);
     deps.ensureDir(outDir);
     const ytdlp = deps.findYtDlp();
-    const isHls = isHlsUrl(finalUrl);
+    const isHls = opts.type === 'm3u8' || isHlsUrl(finalUrl);
 
     const siteLogin = (() => {
       try {
@@ -597,10 +597,9 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
           resume: async () => {},
         });
 
-        const chromiumFetch: typeof fetch =
-          typeof net?.fetch === 'function'
-            ? (net.fetch.bind(net) as unknown as typeof fetch)
-            : fetch;
+        // Electron net.fetch, Referer başlığı verildiğinde Chromium tarafından net::ERR_BLOCKED_BY_CLIENT ile engellenir;
+        // Node'un Electron BoringSSL destekli globalThis.fetch'i Referer/Origin/Cookie/UA başlıklarını eksiksiz iletir.
+        const nativeFetch: typeof fetch = globalThis.fetch;
 
         const runFfmpegFallbackNow = () => {
           if (deps.cancelledIds.has(id) || deps.pausingIds.has(id)) return;
@@ -887,7 +886,7 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
           signal: nativeAbort.signal,
           ffmpegPath,
           isFfmpegOk: deps.isFfmpegOk(),
-          fetchFn: chromiumFetch,
+          fetchFn: nativeFetch,
           onLog: text => {
             if (mainWindow && !mainWindow.isDestroyed()) {
               mainWindow.webContents.send('download-log', { id, text });
