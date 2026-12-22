@@ -102,7 +102,7 @@ export function buildYtDlpArgs(input: YtDlpArgsInput): {
     args.push('--cookies-from-browser', cookiesFromBrowser);
   }
   if (impersonate) {
-    args.push('--impersonate', 'chrome');
+    args.push('--impersonate', 'chrome', '--extractor-args', 'generic:impersonate');
   }
   if (proxyUrl && proxyUrl.trim()) {
     args.push('--proxy', proxyUrl.trim());

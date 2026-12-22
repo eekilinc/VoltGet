@@ -802,51 +802,68 @@ async function analyzeUrl(url: string): Promise<any> {
 
   const isYouTube = /youtube\.com|youtu\.be/i.test(normUrl);
   const ytdlp = findYtDlp();
-  const args = [
-    '--dump-json',
-    '--no-playlist',
-    '--js-runtimes',
-    'node',
-    '--remote-components',
-    'ejs:github',
-    '--no-warnings',
-  ];
-  if (!isYouTube) {
-    args.push(
-      '--add-header',
-      'User-Agent:Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-    );
-  }
-  args.push(normUrl);
-  return new Promise((resolve, reject) => {
-    let proc: ChildProcess;
-    try {
-      proc = spawn(ytdlp, args, { shell: false, windowsHide: true });
-    } catch (e: any) {
-      log.warn('[VoltGet] analyzeUrl primary spawn failed, trying fallback', {
-        message: e.message,
-      });
-      proc = spawn('yt-dlp', args, { shell: false, windowsHide: true });
+  const runAnalyzeOnce = (impersonate: boolean): Promise<any> => {
+    const args = [
+      '--dump-json',
+      '--no-playlist',
+      '--js-runtimes',
+      'node',
+      '--remote-components',
+      'ejs:github',
+      '--no-warnings',
+    ];
+    if (impersonate) {
+      args.push('--impersonate', 'chrome', '--extractor-args', 'generic:impersonate');
+    } else if (!isYouTube) {
+      args.push(
+        '--add-header',
+        'User-Agent:Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36'
+      );
     }
-    let out = '',
-      err = '';
-    proc.stdout?.on('data', (d: Buffer) => (out += d.toString('utf-8')));
-    proc.stderr?.on('data', (d: Buffer) => (err += d.toString('utf-8')));
-    proc.on('close', code => {
-      if (code === 0) {
-        try {
-          resolve(parseInfoMod(parseYtDlpJson(out)));
-        } catch (e: any) {
-          reject(
-            `JSON parse hatası: ${e.message}\nÇıktı: ${out.slice(0, 800)}\nHata: ${err.slice(0, 800)}`
-          );
-        }
-      } else {
-        reject(redactSecrets(err.slice(0, 1500) || `yt-dlp çıkış kodu ${code}`));
+    args.push(normUrl);
+    return new Promise((resolve, reject) => {
+      let proc: ChildProcess;
+      try {
+        proc = spawn(ytdlp, args, { shell: false, windowsHide: true });
+      } catch (e: any) {
+        log.warn('[VoltGet] analyzeUrl primary spawn failed, trying fallback', {
+          message: e.message,
+        });
+        proc = spawn('yt-dlp', args, { shell: false, windowsHide: true });
       }
+      let out = '',
+        err = '';
+      proc.stdout?.on('data', (d: Buffer) => (out += d.toString('utf-8')));
+      proc.stderr?.on('data', (d: Buffer) => (err += d.toString('utf-8')));
+      proc.on('close', code => {
+        if (code === 0) {
+          try {
+            resolve(parseInfoMod(parseYtDlpJson(out)));
+          } catch (e: any) {
+            reject(
+              `JSON parse hatası: ${e.message}\nÇıktı: ${out.slice(0, 800)}\nHata: ${err.slice(0, 800)}`
+            );
+          }
+        } else {
+          reject(redactSecrets(err.slice(0, 1500) || `yt-dlp çıkış kodu ${code}`));
+        }
+      });
+      proc.on('error', (e: any) => reject(`yt-dlp çalıştırılamadı: ${e.message}\nYol: ${ytdlp}`));
     });
-    proc.on('error', (e: any) => reject(`yt-dlp çalıştırılamadı: ${e.message}\nYol: ${ytdlp}`));
-  });
+  };
+
+  try {
+    return await runAnalyzeOnce(false);
+  } catch (firstErr: any) {
+    const errText = String(firstErr || '');
+    if (
+      !isYouTube &&
+      /impersonat|cloudflare|HTTP Error 403|403:\s*Forbidden|bot check/i.test(errText)
+    ) {
+      return await runAnalyzeOnce(true);
+    }
+    throw firstErr;
+  }
 }
 
 // queue helpers

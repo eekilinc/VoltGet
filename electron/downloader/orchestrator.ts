@@ -10,6 +10,7 @@ import {
   isFfmpegHttpNotFound,
   isSignedStreamUrl,
   shouldDropCookiesRetry,
+  shouldImpersonateRetry,
   shouldRunFfmpegFallback,
 } from '../downloader/completion.js';
 import { downloadHlsNative } from './hlsNative.js';
@@ -783,7 +784,16 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
       return;
     }
 
-    log.info('[VoltGet] starting download process', { id, ytdlp });
+    log.info('[VoltGet] starting download process', {
+      id,
+      ytdlp,
+      url: redactSecrets(finalUrl),
+      pageUrl: redactSecrets(opts.pageUrl || ''),
+      type: opts.type || '',
+      isHls,
+      hasReferer: !!opts.referer,
+      impersonate: !!opts.impersonate,
+    });
     const proc: ChildProcess = spawnYtDlp(ytdlp, args);
 
     proc.on('error', (procErr: any) => {
@@ -997,6 +1007,25 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
         return;
       }
       const failed = (code ?? 1) !== 0;
+      // MDM-tarzı otomatik kurtarma: Cloudflare / 403 bot engelinde --impersonate chrome + generic:impersonate ile 1 kez tekrar dene
+      if (failed && !isYouTube && !opts.impersonate && shouldImpersonateRetry(ytDlpStderrTail)) {
+        log.info('[VoltGet] yt-dlp hit 403/Cloudflare; retrying with Chrome TLS impersonation', {
+          id,
+          url: redactSecrets(finalUrl),
+        });
+        deps.activeDownloads.delete(id);
+        deps.activeOpts.delete(id);
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('download-log', {
+            id,
+            text: '🛡️ Cloudflare / 403 tespit edildi — Chrome TLS kimliğiyle (--impersonate chrome) yeniden deneniyor...',
+          });
+        }
+        void doStartDownload(id, { ...opts, url: finalUrl, impersonate: true }).catch(e =>
+          log.error('[VoltGet] impersonate retry failed', { error: String(e) })
+        );
+        return;
+      }
       // MDM-tarzı otomatik kurtarma: YouTube oturumlu çerez reddi -> çerezsiz 1 kez tekrar dene
       if (failed && isYouTube && !opts.noCookies && shouldDropCookiesRetry(true, ytDlpStderrTail)) {
         log.info('[VoltGet] YouTube refused signed-in cookies; retrying without cookies', { id });

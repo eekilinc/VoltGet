@@ -192,6 +192,7 @@ describe('args.ts', () => {
       });
       expect(res.args).toContain('--impersonate');
       expect(res.args).toContain('chrome');
+      expect(res.args).toContain('generic:impersonate');
       expect(res.args).toContain('--no-cookies-from-browser');
 
       const ffArgs = buildFfmpegFallbackArgs(
