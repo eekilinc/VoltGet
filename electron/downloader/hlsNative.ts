@@ -29,6 +29,7 @@ export interface HlsSegment {
   duration: number;
   sequence: number;
   key?: HlsKeyInfo;
+  byteRange?: { start: number; end: number };
 }
 
 export interface HlsMediaPlaylist {
@@ -169,6 +170,8 @@ export function parseHlsMediaPlaylist(text: string, baseUrl: string): HlsMediaPl
   let currentKey: HlsKeyInfo | undefined;
   let isEncryptedDrm = false;
   let pendingDuration = 0;
+  let pendingRange: { start: number; end: number } | undefined;
+  let runningRangeEnd = 0;
   const segments: HlsSegment[] = [];
 
   for (let i = 0; i < lines.length; i++) {
@@ -205,6 +208,17 @@ export function parseHlsMediaPlaylist(text: string, baseUrl: string): HlsMediaPl
           iv,
         };
       }
+    } else if (line.startsWith('#EXT-X-BYTERANGE:')) {
+      const spec = line.slice('#EXT-X-BYTERANGE:'.length).trim();
+      const [lenStr, offStr] = spec.split('@');
+      const len = parseInt(lenStr || '0', 10);
+      if (len > 0) {
+        const start = offStr !== undefined ? parseInt(offStr, 10) : runningRangeEnd;
+        if (Number.isFinite(start) && start >= 0) {
+          pendingRange = { start, end: start + len - 1 };
+          runningRangeEnd = start + len;
+        }
+      }
     } else if (line.startsWith('#EXTINF:')) {
       pendingDuration = parseFloat(line.slice(8).split(',')[0] || '0') || 0;
     } else if (!line.startsWith('#')) {
@@ -214,9 +228,11 @@ export function parseHlsMediaPlaylist(text: string, baseUrl: string): HlsMediaPl
           duration: pendingDuration,
           sequence: mediaSequence + segments.length,
           key: currentKey ? { ...currentKey } : undefined,
+          byteRange: pendingRange,
         });
       } catch {}
       pendingDuration = 0;
+      pendingRange = undefined;
     }
   }
 
@@ -243,6 +259,31 @@ export function stripFakeSegmentHeader(buf: Buffer): Buffer {
     }
   }
   return buf;
+}
+
+/**
+ * MDM #3146: Yalnızca resim (PNG/JPEG/GIF/WebP/BMP) veya boş gövde dönen, içinde hiç MPEG-TS
+ * (0x47) ya da fMP4 (ftyp/moof/styp) verisi barındırmayan bozuk HLS parçalarını tespit eder.
+ */
+export function isImageOnlyOrEmptySegment(buf: Buffer): boolean {
+  if (!buf || buf.length === 0) return true;
+  if (buf.length >= 8) {
+    const box = buf.subarray(4, 8).toString('ascii');
+    if (box === 'ftyp' || box === 'styp' || box === 'moof' || box === 'sidx') return false;
+  }
+  if (buf[0] === 0x47 && (buf.length < 189 || buf[188] === 0x47)) return false;
+  const isPng =
+    buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+  const isJpg = buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+  const isGif = buf.length >= 4 && buf.subarray(0, 4).toString('ascii') === 'GIF8';
+  const isWebp =
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WEBP';
+  const isHtml =
+    buf.length >= 15 &&
+    /^\s*<(?:!doctype|html|head|body|xml)/i.test(buf.subarray(0, 64).toString('utf8'));
+  return isPng || isJpg || isGif || isWebp || isHtml;
 }
 
 function decryptAes128(
@@ -428,8 +469,11 @@ export async function downloadHlsNative(opts: NativeHlsDownloadOptions): Promise
 
   const keyCache = new Map<string, Buffer>();
   const total = media.segments.length;
-  const segFiles: string[] = new Array(total);
+  const segFiles: Array<string | null> = new Array(total).fill(null);
   let completed = 0;
+  let skippedCount = 0;
+  let consecutiveSkipped = 0;
+  const MAX_CONSECUTIVE_SKIPS = 5;
   let totalBytes = 0;
   const startedAt = Date.now();
   let lastProgressAt = 0;
@@ -447,16 +491,58 @@ export async function downloadHlsNative(opts: NativeHlsDownloadOptions): Promise
       const idx = nextIdx++;
       if (idx >= total) return;
       const seg = media.segments[idx];
-      let raw = await fetchBufferWithRetry(fetchFn, seg.url, headers, opts.signal, 3);
-      if (seg.key && seg.key.method === 'AES-128') {
-        let keyBuf = keyCache.get(seg.key.uri);
-        if (!keyBuf) {
-          keyBuf = await fetchBufferWithRetry(fetchFn, seg.key.uri, headers, opts.signal, 2);
-          keyCache.set(seg.key.uri, keyBuf);
+      const segHeaders = seg.byteRange
+        ? { ...headers, Range: `bytes=${seg.byteRange.start}-${seg.byteRange.end}` }
+        : headers;
+
+      let clean: Buffer | null = null;
+      let lastSegErr: unknown = null;
+      for (let mediaTry = 0; mediaTry < 3; mediaTry++) {
+        try {
+          let raw = await fetchBufferWithRetry(fetchFn, seg.url, segHeaders, opts.signal, 2);
+          if (seg.key && seg.key.method === 'AES-128') {
+            let keyBuf = keyCache.get(seg.key.uri);
+            if (!keyBuf) {
+              keyBuf = await fetchBufferWithRetry(fetchFn, seg.key.uri, headers, opts.signal, 2);
+              keyCache.set(seg.key.uri, keyBuf);
+            }
+            raw = decryptAes128(raw, keyBuf, seg.sequence, seg.key.iv);
+          }
+          const stripped = stripFakeSegmentHeader(raw);
+          if (isImageOnlyOrEmptySegment(stripped)) {
+            lastSegErr = new Error('Parça yalnızca resim veya boş veri döndü');
+            if (mediaTry < 2) {
+              await new Promise(r => setTimeout(r, 350 * (mediaTry + 1)));
+              continue;
+            }
+            break;
+          }
+          clean = stripped;
+          break;
+        } catch (e: any) {
+          if (opts.signal?.aborted) throw e;
+          lastSegErr = e;
+          break;
         }
-        raw = decryptAes128(raw, keyBuf, seg.sequence, seg.key.iv);
       }
-      const clean = stripFakeSegmentHeader(raw);
+
+      if (!clean) {
+        const errMsg = String((lastSegErr as any)?.message || lastSegErr || '');
+        const skippable =
+          idx > 0 && (/HTTP\s+(404|410)/i.test(errMsg) || /yalnızca resim|boş veri/i.test(errMsg));
+        if (skippable && consecutiveSkipped < MAX_CONSECUTIVE_SKIPS) {
+          consecutiveSkipped++;
+          skippedCount++;
+          completed++;
+          opts.onLog?.(
+            `⚠️ HLS parça #${idx + 1}/${total} alınamadı (${errMsg}), atlanarak devam ediliyor`
+          );
+          continue;
+        }
+        throw lastSegErr instanceof Error ? lastSegErr : new Error(errMsg);
+      }
+
+      consecutiveSkipped = 0;
       const segPath = path.join(opts.tempDir, `seg_${String(idx).padStart(6, '0')}.bin`);
       await fs.promises.writeFile(segPath, clean);
       segFiles[idx] = segPath;
@@ -481,6 +567,9 @@ export async function downloadHlsNative(opts: NativeHlsDownloadOptions): Promise
 
   await Promise.all(Array.from({ length: Math.min(concurrency, total) }, () => worker()));
   opts.signal?.throwIfAborted();
+  if (skippedCount > 0) {
+    opts.onLog?.(`ℹ️ Toplam ${skippedCount} bozuk/eksik HLS parçası atlandı`);
+  }
 
   // Tüm parçaları tek dosyada birleştir
   const joinedPath = path.join(opts.tempDir, `joined_${Date.now()}.ts`);
@@ -489,11 +578,13 @@ export async function downloadHlsNative(opts: NativeHlsDownloadOptions): Promise
     ws.write(initBuf);
   }
   for (let i = 0; i < total; i++) {
-    const data = await fs.promises.readFile(segFiles[i]);
+    const sf = segFiles[i];
+    if (!sf) continue;
+    const data = await fs.promises.readFile(sf);
     if (!ws.write(data)) {
       await new Promise<void>(resolve => ws.once('drain', resolve));
     }
-    await fs.promises.unlink(segFiles[i]).catch(() => {});
+    await fs.promises.unlink(sf).catch(() => {});
   }
   await new Promise<void>((resolve, reject) => {
     ws.end(() => resolve());

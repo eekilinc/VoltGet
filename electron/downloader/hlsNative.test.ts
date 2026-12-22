@@ -7,10 +7,12 @@ import path from 'path';
 import { once } from 'events';
 import {
   downloadHlsNative,
+  isImageOnlyOrEmptySegment,
   parseHlsMaster,
   parseHlsMediaPlaylist,
   stripFakeSegmentHeader,
 } from './hlsNative.js';
+import { detectBrowserProfile } from './browserFetch.js';
 
 function makeValidTsPacket(count: number, fillByte: number): Buffer {
   const buf = Buffer.alloc(count * 188, fillByte);
@@ -200,5 +202,70 @@ describe('hlsNative (Chromium-TLS Native HLS Downloader)', () => {
     });
     expect(result.segmentsCount).toBe(1);
     expect(fs.readFileSync(result.filePath).equals(segTs)).toBe(true);
+  });
+
+  it('parses #EXT-X-BYTERANGE, skips a picture-only or 404 non-first segment (MDM #3146), and detects browser profile', async () => {
+    expect(detectBrowserProfile('Mozilla/5.0 ... Firefox/134.0')).toBe('firefox');
+    expect(detectBrowserProfile('Mozilla/5.0 ... Chrome/134.0.0.0')).toBe('chrome');
+
+    const purePng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]);
+    expect(isImageOnlyOrEmptySegment(purePng)).toBe(true);
+    expect(isImageOnlyOrEmptySegment(makeValidTsPacket(2, 0x44))).toBe(false);
+
+    const parsed = parseHlsMediaPlaylist(
+      '#EXTM3U\n#EXTINF:4,\n#EXT-X-BYTERANGE:100@0\ndata.ts\n#EXTINF:4,\n#EXT-X-BYTERANGE:150\ndata.ts\n',
+      'https://cdn.test/hls/idx.m3u8'
+    );
+    expect(parsed.segments[0].byteRange).toEqual({ start: 0, end: 99 });
+    expect(parsed.segments[1].byteRange).toEqual({ start: 100, end: 249 });
+
+    const seg0 = makeValidTsPacket(3, 0xaa);
+    const seg2 = makeValidTsPacket(3, 0xbb);
+    const server = http.createServer((req, res) => {
+      if (req.url === '/m.m3u8') {
+        res.writeHead(200);
+        res.end(
+          '#EXTM3U\n#EXTINF:4,\ns0.ts\n#EXTINF:4,\ns1.jpg\n#EXTINF:4,\ns2.ts\n#EXT-X-ENDLIST'
+        );
+        return;
+      }
+      if (req.url === '/s0.ts') {
+        res.writeHead(200);
+        res.end(seg0);
+        return;
+      }
+      if (req.url === '/s1.jpg') {
+        // Picture-only broken segment — should be skipped without failing movie
+        res.writeHead(200, { 'Content-Type': 'image/png' });
+        res.end(purePng);
+        return;
+      }
+      if (req.url === '/s2.ts') {
+        res.writeHead(200);
+        res.end(seg2);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    server.listen(0, '127.0.0.1');
+    cleanups.push(() => {
+      server.closeAllConnections();
+      server.close();
+    });
+    await once(server, 'listening');
+    const port = (server.address() as import('net').AddressInfo).port;
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vg-hls-skip-'));
+    cleanups.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    const outPath = path.join(tmpDir, 'out.mp4');
+    const res = await downloadHlsNative({
+      url: `http://127.0.0.1:${port}/m.m3u8`,
+      outPath,
+      tempDir: path.join(tmpDir, 'tmp'),
+      headers: {},
+      concurrency: 1,
+      isFfmpegOk: false,
+    });
+    expect(fs.readFileSync(res.filePath).equals(Buffer.concat([seg0, seg2]))).toBe(true);
   });
 });

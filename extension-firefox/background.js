@@ -42,6 +42,7 @@ const sentUrlCache = new Map();
 const interceptedDownloadUrls = new Map();
 const altBypassState = { lastAt: 0, urls: new Map() };
 const requestHeaderMeta = new Map(); // requestId -> { referer, origin, cookie, userAgent, at }
+const sentHeadersByUrl = new Map(); // url -> { referer, origin, cookie, userAgent, at } (MDM #1540)
 const tabMaybeMap = new Map(); // tabId -> Array<{ url, frameId, mime, meta, time }>
 const tabMediaMap = new Map(); // tabId -> Array<{ url, rawUrl, type, frameId, referer, origin, cookie, userAgent, time }>
 const domainMediaMap = new Map(); // domain -> Array<{ url, type, time }>
@@ -771,9 +772,11 @@ async function openOrFocusDesktopApp() {
 function recordSniffedNetworkMedia(details, detectedType, headerMeta, isMediaFlag) {
   const rawUrl = details.url;
   const normalizedUrl = normalizeToMasterPlaylist(rawUrl);
-  const referer = headerMeta?.referer || details.initiator || '';
+  const urlMeta = sentHeadersByUrl.get(rawUrl) || sentHeadersByUrl.get(normalizedUrl);
+  const effectiveMeta = headerMeta || urlMeta;
+  const referer = effectiveMeta?.referer || details.initiator || '';
   const origin =
-    headerMeta?.origin ||
+    effectiveMeta?.origin ||
     (() => {
       try {
         return referer ? new URL(referer).origin : '';
@@ -781,9 +784,9 @@ function recordSniffedNetworkMedia(details, detectedType, headerMeta, isMediaFla
         return '';
       }
     })();
-  const cookie = headerMeta?.cookie || '';
+  const cookie = effectiveMeta?.cookie || '';
   const userAgent =
-    headerMeta?.userAgent ||
+    effectiveMeta?.userAgent ||
     (typeof navigator !== 'undefined' && navigator.userAgent ? navigator.userAgent : '');
   const frameId = typeof details.frameId === 'number' ? details.frameId : 0;
   const mediaEntry = {
@@ -878,7 +881,11 @@ async function sniffManifestKind(url) {
       text += dec.decode(value, { stream: true });
     }
     const clean = text.replace(/^\uFEFF/, '').trimStart();
-    if (clean.startsWith('#EXTM3U')) return 'm3u8';
+    if (clean.startsWith('#EXTM3U')) {
+      // MDM fix-hls-preview-and-master: hover önizleme (#EXT-X-I-FRAMES-ONLY) listelerini asıl video sayma
+      if (/#EXT-X-I-FRAMES-ONLY/i.test(clean)) return '';
+      return 'm3u8';
+    }
     if (/<MPD[\s>]/i.test(clean)) return 'mpd';
     return '';
   } catch {
@@ -936,17 +943,26 @@ try {
       else if (n === 'user-agent') userAgent = h.value || '';
     }
     if (referer || origin || cookie || userAgent) {
-      requestHeaderMeta.delete(details.requestId);
-      requestHeaderMeta.set(details.requestId, {
+      const entry = {
         referer,
         origin,
         cookie,
         userAgent,
         at: Date.now(),
-      });
+      };
+      requestHeaderMeta.delete(details.requestId);
+      requestHeaderMeta.set(details.requestId, entry);
       if (requestHeaderMeta.size > 512) {
         const firstKey = requestHeaderMeta.keys().next().value;
         if (firstKey) requestHeaderMeta.delete(firstKey);
+      }
+      if (details.url) {
+        sentHeadersByUrl.delete(details.url);
+        sentHeadersByUrl.set(details.url, entry);
+        if (sentHeadersByUrl.size > 256) {
+          const firstUrl = sentHeadersByUrl.keys().next().value;
+          if (firstUrl) sentHeadersByUrl.delete(firstUrl);
+        }
       }
     }
   };
@@ -975,6 +991,15 @@ chrome.webRequest.onBeforeRequest.addListener(
 
     const isFile = DOC_PAT.test(url) || ARCHIVE_PAT.test(url) || INSTALLER_PAT.test(url);
     if (!isFile) return;
+    // KRİTİK: master.txt / playlist.txt / fastplay / manifests gibi gizli HLS akışları .txt yüzünden
+    // onBeforeRequest'te (onSendHeaders'tan ÖNCE!) yakalanmamalı — onHeadersReceived'e bırak!
+    if (
+      SITE_CDN.test(url) ||
+      MEDIA_PAT.test(url) ||
+      /(?:master|playlist|index|manifest|sublist)[^/]*\.txt($|\?)/i.test(url)
+    ) {
+      return;
+    }
 
     const detectedType = detectType(url);
     recordSniffedNetworkMedia(
@@ -1080,26 +1105,30 @@ function pickBestStreamFromList(list, preferredFrameId) {
       if (frameBest) return frameBest;
     }
   }
-  const master = list.find(x => /master\.(txt|m3u8)|manifest\.mpd|\/q\/\d+/i.test(x.url));
+  const PREVIEW_RE = /(?:iframe|trickplay|preview|thumb|sprite|storyboard|teaser|preroll)/i;
+  const realList = list.filter(x => !PREVIEW_RE.test(x.url || ''));
+  const pool = realList.length > 0 ? realList : list;
+
+  const master = pool.find(x => /master\.(txt|m3u8)|manifest\.mpd|\/q\/\d+/i.test(x.url));
   if (master) return master;
-  const mimeM3u8 = list.find(x => x.type === 'm3u8' && !/(?:_aud|audio|tracks-a)/i.test(x.url));
+  const mimeM3u8 = pool.find(x => x.type === 'm3u8' && !/(?:_aud|audio|tracks-a)/i.test(x.url));
   if (mimeM3u8) return mimeM3u8;
-  const mainPlaylist = list.find(
+  const mainPlaylist = pool.find(
     x => /(playlist|index)\.m3u8/i.test(x.url) && !/(?:video|audio|_vid|_aud|tracks-v)/i.test(x.url)
   );
   if (mainPlaylist) return mainPlaylist;
-  const mp4 = list.find(
+  const mp4 = pool.find(
     x =>
       (x.type === 'mp4' || /\.mp4($|\?)/i.test(x.url)) && !/frag|segment|part|f[0-9]+/i.test(x.url)
   );
   if (mp4) return mp4;
-  const anyM3u8 = list.find(
+  const anyM3u8 = pool.find(
     x =>
       (x.type === 'm3u8' || x.url.includes('.m3u8') || x.url.includes('/q/')) &&
       !/(?:_aud|audio)/i.test(x.url)
   );
   if (anyM3u8) return anyM3u8;
-  return list[0];
+  return pool[0];
 }
 
 // Mesajlaşma (Content script + Popup) — tüm async handler'lar güvenli try/catch ile sarılı

@@ -8,10 +8,12 @@ import {
   decodeFfmpegErrorCode,
   findNewestDownload,
   isFfmpegHttpNotFound,
+  isSignedStreamUrl,
   shouldDropCookiesRetry,
   shouldRunFfmpegFallback,
 } from '../downloader/completion.js';
 import { downloadHlsNative } from './hlsNative.js';
+import { createBrowserFetch } from './browserFetch.js';
 import { parseFfmpegProgressLine, parseYtDlpProgressLine } from '../downloader/progress.js';
 import { getRetryPolicyFrom, resetRetryAttempts, scheduleRetry } from '../downloader/retry.js';
 import log from '../log/logger.js';
@@ -76,7 +78,7 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
     deps.pausingIds.delete(id);
     deps.cancelledIds.delete(id);
 
-    const rawOriginalUrl = String(opts.rawUrl || opts.url || '');
+    let rawOriginalUrl = String(opts.rawUrl || opts.url || '');
     let finalUrl = opts.skipMasterNormalize
       ? rawOriginalUrl
       : normalizeToMasterPlaylist(opts.url || '');
@@ -121,6 +123,7 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
         log.info('[VoltGet] doStartDownload resolved embed URL to real stream:', {
           matched: redactSecrets(matched),
         });
+        rawOriginalUrl = matched;
         finalUrl = matched;
         opts.url = matched;
       }
@@ -277,6 +280,506 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
     args.push(finalUrl);
 
     if (deps.pausingIds.has(id) || deps.cancelledIds.has(id)) {
+      return;
+    }
+
+    const launchNativeHlsThenFfmpeg = (ytDlpExitCode: number | null) => {
+      if (deps.cancelledIds.has(id) || deps.pausingIds.has(id)) return;
+      const rawFileName = sanitizeFilename(
+        opts.filename || (opts.title ? `${opts.title}.mp4` : `video_${Date.now()}.mp4`)
+      );
+      const actualOut = path.join(outDir, rawFileName);
+      const nativeUrl = rawOriginalUrl || finalUrl;
+
+      const nativeHeaders: Record<string, string> = {
+        'User-Agent':
+          opts.userAgent ||
+          opts.customUserAgent ||
+          matchedRule?.userAgent ||
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36',
+        Accept: '*/*',
+        'Accept-Language': 'tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7',
+      };
+      const effRef = (opts.referer || opts.pageUrl || '').trim();
+      if (effRef) nativeHeaders['Referer'] = effRef;
+      if (opts.origin && String(opts.origin).trim()) {
+        nativeHeaders['Origin'] = String(opts.origin).trim();
+      } else if (effRef) {
+        try {
+          const refOrig = new URL(effRef).origin;
+          const tgtOrig = new URL(nativeUrl).origin;
+          if (refOrig !== tgtOrig) nativeHeaders['Origin'] = refOrig;
+        } catch {}
+      }
+      if (opts.cookie && String(opts.cookie).trim()) {
+        nativeHeaders['Cookie'] = String(opts.cookie).trim();
+      }
+      if (ruleHeaders) {
+        Object.assign(nativeHeaders, ruleHeaders);
+      }
+
+      const nativeAbort = new AbortController();
+      const hlsTempDir = path.join(tempDir, `hls_${id}_${Date.now()}`);
+      deps.activeDownloads.set(id, {
+        pause: async () => {
+          nativeAbort.abort();
+        },
+        kill: async () => {
+          nativeAbort.abort();
+          try {
+            fs.rmSync(hlsTempDir, { recursive: true, force: true });
+          } catch {}
+        },
+        resume: async () => {},
+      });
+      deps.activeOpts.set(id, { ...opts, url: nativeUrl });
+      deps.updatePowerSaveBlocker();
+
+      // MDM browserlike.rs benzeri: gerçek Chrome/Firefox BoringSSL TLS + HTTP/2 parmak izli istemci (`impit`)
+      const nativeFetch: typeof fetch = createBrowserFetch(nativeHeaders['User-Agent']);
+
+      const runFfmpegFallbackNow = () => {
+        if (deps.cancelledIds.has(id) || deps.pausingIds.has(id)) return;
+        if (!deps.isFfmpegOk()) {
+          log.error(
+            '[VoltGet] ffmpeg missing, cannot run HLS fallback. Install: winget install Gyan.FFmpeg'
+          );
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('download-error', {
+              id,
+              error:
+                'FFmpeg bulunamadı. HLS akışı birleştirilemiyor. Lütfen kurun: winget install Gyan.FFmpeg ve VoltGet uygulamasını yeniden başlatın.',
+            });
+          }
+          deps.updatePowerSaveBlocker();
+          deps.processPending();
+          return;
+        }
+        log.info('[VoltGet] triggering ffmpeg fallback for HLS', {
+          ytDlpExitCode,
+          finalUrl: redactSecrets(finalUrl),
+        });
+        const tempOut = path.join(tempDir, `ff_${id}_${rawFileName}`);
+        const ffArgs = buildFfmpegFallbackArgs(
+          finalUrl,
+          {
+            pageUrl: opts.pageUrl,
+            referer: opts.referer,
+            origin: opts.origin,
+            userAgent: opts.userAgent,
+            cookie: opts.cookie,
+            embedId,
+          },
+          tempOut
+        );
+
+        log.info('[VoltGet ffmpeg fallback]', { id });
+        const ffProc = spawn(ffmpegPath, ffArgs);
+        let ffStderrTail = '';
+        deps.activeDownloads.set(id, {
+          pause: async () => {
+            try {
+              await killProcessTree(ffProc);
+            } catch {}
+          },
+          kill: async () => {
+            try {
+              await killProcessTree(ffProc);
+            } catch {}
+            try {
+              if (fs.existsSync(tempOut)) fs.unlinkSync(tempOut);
+            } catch {}
+          },
+          stopAndKeep: () => {
+            stoppingToKeepIds.add(id);
+            try {
+              ffProc.stdin?.write('q\n');
+            } catch {}
+            setTimeout(() => {
+              if (!ffProc.killed && ffProc.exitCode === null) {
+                try {
+                  ffProc.kill('SIGINT');
+                } catch {}
+              }
+            }, 1500);
+          },
+          resume: async () => {},
+        });
+
+        ffProc.stderr.on('data', (d: Buffer) => {
+          if (deps.pausingIds.has(id) || deps.cancelledIds.has(id)) return;
+          const t = d.toString();
+          ffStderrTail = (ffStderrTail + t).slice(-1500);
+          const parsed = parseFfmpegProgressLine(t);
+          if (parsed && mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('download-progress', {
+              id,
+              percent: 50,
+              total: 'HLS Akışı',
+              speed: parsed.speed || '',
+              eta: parsed.time || '',
+              raw: `FFmpeg indiriyor: ${parsed.time} (${parsed.speed})`,
+            });
+          } else if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('download-log', {
+              id,
+              text: '[ffmpeg] ' + t.trim().slice(0, 400),
+            });
+          }
+        });
+
+        ffProc.on('close', ffCode => {
+          if (deps.cancelledIds.has(id)) {
+            log.info('[VoltGet] ffmpeg fallback process closed after cancel', { id });
+            deps.cancelledIds.delete(id);
+            deps.activeDownloads.delete(id);
+            deps.activeOpts.delete(id);
+            try {
+              if (fs.existsSync(tempOut)) fs.unlinkSync(tempOut);
+            } catch {}
+            deps.updatePowerSaveBlocker();
+            deps.processPending();
+            return;
+          }
+          if (deps.pausingIds.has(id)) {
+            deps.pausingIds.delete(id);
+            deps.activeDownloads.delete(id);
+            deps.activeOpts.delete(id);
+            deps.updatePowerSaveBlocker();
+            deps.processPending();
+            return;
+          }
+          const wasStopAndKeep = stoppingToKeepIds.has(id);
+          if (wasStopAndKeep) {
+            stoppingToKeepIds.delete(id);
+          }
+          const effectiveCode =
+            wasStopAndKeep && fs.existsSync(tempOut) && fs.statSync(tempOut).size > 0
+              ? 0
+              : ffCode ?? 1;
+          if (
+            effectiveCode !== 0 &&
+            !opts.skipMasterNormalize &&
+            rawOriginalUrl &&
+            rawOriginalUrl !== finalUrl &&
+            isFfmpegHttpNotFound(effectiveCode, ffStderrTail)
+          ) {
+            log.info(
+              '[VoltGet] normalized master playlist returned 404; retrying with original stream URL',
+              { id }
+            );
+            try {
+              if (fs.existsSync(tempOut)) fs.unlinkSync(tempOut);
+            } catch {}
+            deps.activeDownloads.delete(id);
+            deps.activeOpts.delete(id);
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send('download-log', {
+                id,
+                text: '⚠️ Master akış 404 döndü — orijinal imzalı akış bağlantısıyla yeniden deneniyor...',
+              });
+            }
+            void doStartDownload(id, {
+              ...opts,
+              url: rawOriginalUrl,
+              rawUrl: rawOriginalUrl,
+              skipMasterNormalize: true,
+            }).catch(e =>
+              log.error('[VoltGet] original URL fallback failed', { error: String(e) })
+            );
+            return;
+          }
+          if (effectiveCode !== 0) {
+            const scheduled = scheduleRetry(
+              id,
+              getRetryPolicyFrom(appConfig),
+              () => {
+                if (deps.cancelledIds.has(id) || deps.pausingIds.has(id)) return;
+                deps.activeOpts.set(id, { ...opts, url: finalUrl });
+                void doStartDownload(id, opts).catch(e =>
+                  log.error('[VoltGet] retry failed', { error: String(e) })
+                );
+              },
+              (attempt, max, delayMs) => {
+                if (mainWindow && !mainWindow.isDestroyed()) {
+                  mainWindow.webContents.send('download-log', {
+                    id,
+                    text: `🔄 Otomatik yeniden deneme ${attempt}/${max}: ${Math.round(delayMs / 1000)} sn sonra...`,
+                  });
+                }
+              }
+            );
+            if (scheduled) {
+              deps.updatePowerSaveBlocker();
+              return;
+            }
+          } else {
+            resetRetryAttempts(id);
+          }
+          deps.activeDownloads.delete(id);
+          deps.updatePowerSaveBlocker();
+          if (effectiveCode === 0 && fs.existsSync(tempOut)) {
+            try {
+              fs.renameSync(tempOut, actualOut);
+            } catch {
+              try {
+                fs.copyFileSync(tempOut, actualOut);
+                fs.unlinkSync(tempOut);
+              } catch {}
+            }
+          } else {
+            try {
+              fs.unlinkSync(tempOut);
+            } catch {}
+          }
+
+          let statSize = 0;
+          if (effectiveCode === 0 && fs.existsSync(actualOut)) {
+            try {
+              statSize = fs.statSync(actualOut).size;
+            } catch {}
+            deps.addDownloadToHistory({
+              id,
+              url: finalUrl,
+              title: opts.title || path.basename(actualOut),
+              fileName: path.basename(actualOut),
+              filePath: actualOut,
+              fileSize: statSize,
+              date: Date.now(),
+            });
+          }
+
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            const { payload } = buildFfmpegDonePayload(
+              id,
+              effectiveCode,
+              outDir,
+              actualOut,
+              statSize,
+              ffStderrTail
+            );
+            if (effectiveCode !== 0) {
+              mainWindow.webContents.send('download-error', {
+                id,
+                error: decodeFfmpegErrorCode(effectiveCode, ffStderrTail, finalUrl),
+              });
+            }
+            mainWindow.webContents.send('download-done', payload);
+          }
+          try {
+            const sendNote = (title: string, body: string) => {
+              if (deps.notify) {
+                deps.notify(title, body, { jobId: id });
+              } else {
+                new Notification({ title, body }).show();
+              }
+            };
+            if (effectiveCode === 0)
+              sendNote('İndirme tamamlandı (VoltGet)', (opts.title || finalUrl).slice(0, 60));
+            else
+              sendNote(
+                'İndirme hatası',
+                decodeFfmpegErrorCode(effectiveCode, ffStderrTail, finalUrl)
+              );
+          } catch {}
+          deps.processPending();
+        });
+
+        ffProc.on('error', (e: any) => {
+          if (deps.cancelledIds.has(id)) {
+            deps.cancelledIds.delete(id);
+            deps.activeDownloads.delete(id);
+            deps.activeOpts.delete(id);
+            deps.updatePowerSaveBlocker();
+            try {
+              if (fs.existsSync(tempOut)) fs.unlinkSync(tempOut);
+            } catch {}
+            deps.processPending();
+            return;
+          }
+          deps.activeDownloads.delete(id);
+          deps.updatePowerSaveBlocker();
+          try {
+            if (fs.existsSync(tempOut)) fs.unlinkSync(tempOut);
+          } catch {}
+          if (mainWindow && !mainWindow.isDestroyed())
+            mainWindow.webContents.send('download-error', { id, error: String(e) });
+          deps.processPending();
+        });
+      };
+
+      log.info('[VoltGet] launching native browser-TLS HLS downloader', {
+        id,
+        url: redactSecrets(nativeUrl),
+        hasReferer: !!nativeHeaders['Referer'],
+        hasOrigin: !!nativeHeaders['Origin'],
+        hasCookie: !!nativeHeaders['Cookie'],
+      });
+      void downloadHlsNative({
+        url: nativeUrl,
+        outPath: actualOut,
+        tempDir: hlsTempDir,
+        headers: nativeHeaders,
+        concurrency: Math.min(8, matchedRule?.maxConnections || 6),
+        signal: nativeAbort.signal,
+        ffmpegPath,
+        isFfmpegOk: deps.isFfmpegOk(),
+        fetchFn: nativeFetch,
+        onLog: text => {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('download-log', { id, text });
+          }
+        },
+        onProgress: p => {
+          if (deps.pausingIds.has(id) || deps.cancelledIds.has(id)) return;
+          const mb = (p.totalBytes / (1024 * 1024)).toFixed(1);
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('download-progress', {
+              id,
+              percent: p.percent,
+              total: `${mb} MB (${p.downloadedSegments}/${p.totalSegments})`,
+              speed: p.speed,
+              eta: '',
+              raw: `Browser-TLS HLS: ${p.downloadedSegments}/${p.totalSegments} parça (${p.speed})`,
+            });
+          }
+          deps.onProgress?.({
+            id,
+            percent: p.percent,
+            speed: p.speed,
+            title: opts.title || rawFileName,
+          });
+        },
+      })
+        .then(res => {
+          try {
+            fs.rmSync(hlsTempDir, { recursive: true, force: true });
+          } catch {}
+          if (deps.cancelledIds.has(id)) {
+            deps.cancelledIds.delete(id);
+            deps.activeDownloads.delete(id);
+            deps.activeOpts.delete(id);
+            try {
+              if (fs.existsSync(res.filePath)) fs.unlinkSync(res.filePath);
+            } catch {}
+            deps.updatePowerSaveBlocker();
+            deps.processPending();
+            return;
+          }
+          resetRetryAttempts(id);
+          deps.activeDownloads.delete(id);
+          deps.activeOpts.delete(id);
+          deps.updatePowerSaveBlocker();
+          deps.addDownloadToHistory({
+            id,
+            url: nativeUrl,
+            title: opts.title || path.basename(res.filePath),
+            fileName: path.basename(res.filePath),
+            filePath: res.filePath,
+            fileSize: res.size,
+            date: Date.now(),
+          });
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            const { payload } = buildFfmpegDonePayload(id, 0, outDir, res.filePath, res.size);
+            mainWindow.webContents.send('download-done', payload);
+          }
+          try {
+            const title = 'İndirme tamamlandı (VoltGet)';
+            const body = (opts.title || nativeUrl).slice(0, 60);
+            if (deps.notify) deps.notify(title, body, { jobId: id });
+            else new Notification({ title, body }).show();
+          } catch {}
+          deps.processPending();
+        })
+        .catch((err: any) => {
+          try {
+            fs.rmSync(hlsTempDir, { recursive: true, force: true });
+          } catch {}
+          if (deps.cancelledIds.has(id)) {
+            deps.cancelledIds.delete(id);
+            deps.activeDownloads.delete(id);
+            deps.activeOpts.delete(id);
+            deps.updatePowerSaveBlocker();
+            deps.processPending();
+            return;
+          }
+          if (deps.pausingIds.has(id)) {
+            deps.pausingIds.delete(id);
+            deps.activeDownloads.delete(id);
+            deps.activeOpts.delete(id);
+            deps.updatePowerSaveBlocker();
+            deps.processPending();
+            return;
+          }
+          const msg = String(err?.message || err);
+          log.warn('[VoltGet] native HLS failed', {
+            id,
+            url: redactSecrets(nativeUrl),
+            error: msg,
+          });
+          if (/HTTP\s+(403|404|410)|DRM/i.test(msg) || !deps.isFfmpegOk()) {
+            deps.activeDownloads.delete(id);
+            deps.activeOpts.delete(id);
+            deps.updatePowerSaveBlocker();
+            const friendly = /DRM/i.test(msg) ? msg : decodeFfmpegErrorCode(1, msg, nativeUrl);
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send('download-error', { id, error: friendly });
+              mainWindow.webContents.send('download-done', {
+                id,
+                code: 1,
+                outDir,
+                size: 0,
+              });
+            }
+            try {
+              if (deps.notify) deps.notify('İndirme hatası', friendly, { jobId: id });
+              else new Notification({ title: 'İndirme hatası', body: friendly }).show();
+            } catch {}
+            deps.processPending();
+            return;
+          }
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('download-log', {
+              id,
+              text: `⚠️ Native HLS hatası (${msg.slice(0, 120)}) — FFmpeg motoruna geçiliyor...`,
+            });
+          }
+          runFfmpegFallbackNow();
+        });
+    };
+
+    // İmzalı veya gizlenmiş HLS manifestlerinde (fastplay.mom, master.txt, /manifests/ vb.)
+    // Python yt-dlp'ye takılıp WAF/token harcamadan doğrudan Chrome/Firefox TLS Native HLS ile başla!
+    const hasYtDlpSpecialFlags = Boolean(
+      opts.clipStart ||
+        opts.clipEnd ||
+        opts.subtitleLang ||
+        opts.subtitleOnly ||
+        opts.asAudio ||
+        opts.embedThumbnail
+    );
+    const preferNativeHlsDirectly =
+      isHls &&
+      !isYouTube &&
+      !hasYtDlpSpecialFlags &&
+      (/master\.txt|playlist\.txt|index\.txt|\/manifests\/|fastplay|playmix|cdnimages|molystream/i.test(
+        finalUrl
+      ) ||
+        (opts.type === 'm3u8' && isSignedStreamUrl(finalUrl)));
+
+    if (preferNativeHlsDirectly) {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        mainWindow.show();
+        mainWindow.focus();
+        mainWindow.webContents.send('download-started', {
+          id,
+          opts: { ...opts, url: rawOriginalUrl || finalUrl },
+          outDir,
+        });
+        mainWindow.webContents.send('switch-to-download-tab');
+      }
+      launchNativeHlsThenFfmpeg(null);
       return;
     }
 
@@ -546,465 +1049,9 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
         }
       } catch {}
 
-      // Eğer yt-dlp hata verdiyse ve HLS / doğrudan akış ise önce Chromium-TLS Native HLS, gerekirse FFmpeg fallback çalıştır!
+      // Eğer yt-dlp hata verdiyse ve HLS / doğrudan akış ise önce Browser-TLS Native HLS, gerekirse FFmpeg fallback çalıştır!
       if (shouldRunFfmpegFallback(code, isHls)) {
-        if (deps.cancelledIds.has(id) || deps.pausingIds.has(id)) return;
-        const rawFileName = sanitizeFilename(
-          opts.filename || (opts.title ? `${opts.title}.mp4` : `video_${Date.now()}.mp4`)
-        );
-        const actualOut = path.join(outDir, rawFileName);
-        const nativeUrl = rawOriginalUrl || finalUrl;
-
-        const nativeHeaders: Record<string, string> = {
-          'User-Agent':
-            opts.userAgent ||
-            opts.customUserAgent ||
-            matchedRule?.userAgent ||
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36',
-          Accept: '*/*',
-          'Accept-Language': 'tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7',
-        };
-        const effRef = (opts.referer || opts.pageUrl || '').trim();
-        if (effRef) nativeHeaders['Referer'] = effRef;
-        if (opts.origin && String(opts.origin).trim()) {
-          nativeHeaders['Origin'] = String(opts.origin).trim();
-        } else if (effRef) {
-          try {
-            const refOrig = new URL(effRef).origin;
-            const tgtOrig = new URL(nativeUrl).origin;
-            if (refOrig !== tgtOrig) nativeHeaders['Origin'] = refOrig;
-          } catch {}
-        }
-        if (opts.cookie && String(opts.cookie).trim()) {
-          nativeHeaders['Cookie'] = String(opts.cookie).trim();
-        }
-        if (ruleHeaders) {
-          Object.assign(nativeHeaders, ruleHeaders);
-        }
-
-        const nativeAbort = new AbortController();
-        const hlsTempDir = path.join(tempDir, `hls_${id}_${Date.now()}`);
-        deps.activeDownloads.set(id, {
-          pause: async () => {
-            nativeAbort.abort();
-          },
-          kill: async () => {
-            nativeAbort.abort();
-            try {
-              fs.rmSync(hlsTempDir, { recursive: true, force: true });
-            } catch {}
-          },
-          resume: async () => {},
-        });
-
-        // Electron net.fetch, Referer başlığı verildiğinde Chromium tarafından net::ERR_BLOCKED_BY_CLIENT ile engellenir;
-        // Node'un Electron BoringSSL destekli globalThis.fetch'i Referer/Origin/Cookie/UA başlıklarını eksiksiz iletir.
-        const nativeFetch: typeof fetch = globalThis.fetch;
-
-        const runFfmpegFallbackNow = () => {
-          if (deps.cancelledIds.has(id) || deps.pausingIds.has(id)) return;
-          if (!deps.isFfmpegOk()) {
-            log.error(
-              '[VoltGet] ffmpeg missing, cannot run HLS fallback. Install: winget install Gyan.FFmpeg'
-            );
-            if (mainWindow && !mainWindow.isDestroyed()) {
-              mainWindow.webContents.send('download-error', {
-                id,
-                error:
-                  'FFmpeg bulunamadı. HLS akışı birleştirilemiyor. Lütfen kurun: winget install Gyan.FFmpeg ve VoltGet uygulamasını yeniden başlatın.',
-              });
-            }
-            deps.updatePowerSaveBlocker();
-            deps.processPending();
-            return;
-          }
-          log.info('[VoltGet] yt-dlp exited with code', {
-            code,
-            action: 'triggering ffmpeg fallback for HLS',
-            finalUrl: redactSecrets(finalUrl),
-          });
-          const tempOut = path.join(tempDir, `ff_${id}_${rawFileName}`);
-          const ffArgs = buildFfmpegFallbackArgs(
-            finalUrl,
-            {
-              pageUrl: opts.pageUrl,
-              referer: opts.referer,
-              origin: opts.origin,
-              userAgent: opts.userAgent,
-              cookie: opts.cookie,
-              embedId,
-            },
-            tempOut
-          );
-
-          log.info('[VoltGet ffmpeg fallback]', { id });
-          const ffProc = spawn(ffmpegPath, ffArgs);
-          let ffStderrTail = '';
-          deps.activeDownloads.set(id, {
-            pause: async () => {
-              try {
-                await killProcessTree(ffProc);
-              } catch {}
-            },
-            kill: async () => {
-              try {
-                await killProcessTree(ffProc);
-              } catch {}
-              try {
-                if (fs.existsSync(tempOut)) fs.unlinkSync(tempOut);
-              } catch {}
-            },
-            stopAndKeep: () => {
-              stoppingToKeepIds.add(id);
-              try {
-                ffProc.stdin?.write('q\n');
-              } catch {}
-              setTimeout(() => {
-                if (!ffProc.killed && ffProc.exitCode === null) {
-                  try {
-                    ffProc.kill('SIGINT');
-                  } catch {}
-                }
-              }, 1500);
-            },
-            resume: async () => {},
-          });
-
-          ffProc.stderr.on('data', (d: Buffer) => {
-            if (deps.pausingIds.has(id) || deps.cancelledIds.has(id)) return;
-            const t = d.toString();
-            ffStderrTail = (ffStderrTail + t).slice(-1500);
-            const parsed = parseFfmpegProgressLine(t);
-            if (parsed && mainWindow && !mainWindow.isDestroyed()) {
-              mainWindow.webContents.send('download-progress', {
-                id,
-                percent: 50,
-                total: 'HLS Akışı',
-                speed: parsed.speed || '',
-                eta: parsed.time || '',
-                raw: `FFmpeg indiriyor: ${parsed.time} (${parsed.speed})`,
-              });
-            } else if (mainWindow && !mainWindow.isDestroyed()) {
-              mainWindow.webContents.send('download-log', {
-                id,
-                text: '[ffmpeg] ' + t.trim().slice(0, 400),
-              });
-            }
-          });
-
-          ffProc.on('close', ffCode => {
-            if (deps.cancelledIds.has(id)) {
-              log.info('[VoltGet] ffmpeg fallback process closed after cancel', { id });
-              deps.cancelledIds.delete(id);
-              deps.activeDownloads.delete(id);
-              deps.activeOpts.delete(id);
-              try {
-                if (fs.existsSync(tempOut)) fs.unlinkSync(tempOut);
-              } catch {}
-              deps.updatePowerSaveBlocker();
-              deps.processPending();
-              return;
-            }
-            if (deps.pausingIds.has(id)) {
-              deps.pausingIds.delete(id);
-              deps.activeDownloads.delete(id);
-              deps.activeOpts.delete(id);
-              deps.updatePowerSaveBlocker();
-              deps.processPending();
-              return;
-            }
-            const wasStopAndKeep = stoppingToKeepIds.has(id);
-            if (wasStopAndKeep) {
-              stoppingToKeepIds.delete(id);
-            }
-            const effectiveCode =
-              wasStopAndKeep && fs.existsSync(tempOut) && fs.statSync(tempOut).size > 0
-                ? 0
-                : ffCode ?? 1;
-            // Master playlist normalizasyonu 404 (3419392776) döndüyse ve orijinal imzalı akış farklıysa doğrudan orijinal akışı dene
-            if (
-              effectiveCode !== 0 &&
-              !opts.skipMasterNormalize &&
-              rawOriginalUrl &&
-              rawOriginalUrl !== finalUrl &&
-              isFfmpegHttpNotFound(effectiveCode, ffStderrTail)
-            ) {
-              log.info(
-                '[VoltGet] normalized master playlist returned 404; retrying with original stream URL',
-                { id }
-              );
-              try {
-                if (fs.existsSync(tempOut)) fs.unlinkSync(tempOut);
-              } catch {}
-              deps.activeDownloads.delete(id);
-              deps.activeOpts.delete(id);
-              if (mainWindow && !mainWindow.isDestroyed()) {
-                mainWindow.webContents.send('download-log', {
-                  id,
-                  text: '⚠️ Master akış 404 döndü — orijinal imzalı akış bağlantısıyla yeniden deneniyor...',
-                });
-              }
-              void doStartDownload(id, {
-                ...opts,
-                url: rawOriginalUrl,
-                rawUrl: rawOriginalUrl,
-                skipMasterNormalize: true,
-              }).catch(e =>
-                log.error('[VoltGet] original URL fallback failed', { error: String(e) })
-              );
-              return;
-            }
-            if (effectiveCode !== 0) {
-              const scheduled = scheduleRetry(
-                id,
-                getRetryPolicyFrom(appConfig),
-                () => {
-                  if (deps.cancelledIds.has(id) || deps.pausingIds.has(id)) return;
-                  deps.activeOpts.set(id, { ...opts, url: finalUrl });
-                  void doStartDownload(id, opts).catch(e =>
-                    log.error('[VoltGet] retry failed', { error: String(e) })
-                  );
-                },
-                (attempt, max, delayMs) => {
-                  if (mainWindow && !mainWindow.isDestroyed()) {
-                    mainWindow.webContents.send('download-log', {
-                      id,
-                      text: `🔄 Otomatik yeniden deneme ${attempt}/${max}: ${Math.round(delayMs / 1000)} sn sonra...`,
-                    });
-                  }
-                }
-              );
-              if (scheduled) {
-                deps.updatePowerSaveBlocker();
-                return;
-              }
-            } else {
-              resetRetryAttempts(id);
-            }
-            deps.activeDownloads.delete(id);
-            deps.updatePowerSaveBlocker();
-            if (effectiveCode === 0 && fs.existsSync(tempOut)) {
-              try {
-                fs.renameSync(tempOut, actualOut);
-              } catch {
-                try {
-                  fs.copyFileSync(tempOut, actualOut);
-                  fs.unlinkSync(tempOut);
-                } catch {}
-              }
-            } else {
-              try {
-                fs.unlinkSync(tempOut);
-              } catch {}
-            }
-
-            let statSize = 0;
-            if (effectiveCode === 0 && fs.existsSync(actualOut)) {
-              try {
-                statSize = fs.statSync(actualOut).size;
-              } catch {}
-              deps.addDownloadToHistory({
-                id,
-                url: finalUrl,
-                title: opts.title || path.basename(actualOut),
-                fileName: path.basename(actualOut),
-                filePath: actualOut,
-                fileSize: statSize,
-                date: Date.now(),
-              });
-            }
-
-            if (mainWindow && !mainWindow.isDestroyed()) {
-              const { payload } = buildFfmpegDonePayload(
-                id,
-                effectiveCode,
-                outDir,
-                actualOut,
-                statSize,
-                ffStderrTail
-              );
-              if (effectiveCode !== 0) {
-                mainWindow.webContents.send('download-error', {
-                  id,
-                  error: decodeFfmpegErrorCode(effectiveCode, ffStderrTail, finalUrl),
-                });
-              }
-              mainWindow.webContents.send('download-done', payload);
-            }
-            try {
-              const sendNote = (title: string, body: string) => {
-                if (deps.notify) {
-                  deps.notify(title, body, { jobId: id });
-                } else {
-                  new Notification({ title, body }).show();
-                }
-              };
-              if (effectiveCode === 0)
-                sendNote('İndirme tamamlandı (VoltGet)', (opts.title || finalUrl).slice(0, 60));
-              else
-                sendNote(
-                  'İndirme hatası',
-                  decodeFfmpegErrorCode(effectiveCode, ffStderrTail, finalUrl)
-                );
-            } catch {}
-            deps.processPending();
-          });
-
-          ffProc.on('error', (e: any) => {
-            if (deps.cancelledIds.has(id)) {
-              deps.cancelledIds.delete(id);
-              deps.activeDownloads.delete(id);
-              deps.activeOpts.delete(id);
-              deps.updatePowerSaveBlocker();
-              try {
-                if (fs.existsSync(tempOut)) fs.unlinkSync(tempOut);
-              } catch {}
-              deps.processPending();
-              return;
-            }
-            deps.activeDownloads.delete(id);
-            deps.updatePowerSaveBlocker();
-            try {
-              if (fs.existsSync(tempOut)) fs.unlinkSync(tempOut);
-            } catch {}
-            if (mainWindow && !mainWindow.isDestroyed())
-              mainWindow.webContents.send('download-error', { id, error: String(e) });
-            deps.processPending();
-          });
-        };
-
-        log.info('[VoltGet] triggering native Chromium-TLS HLS downloader', {
-          id,
-          url: redactSecrets(nativeUrl),
-        });
-        void downloadHlsNative({
-          url: nativeUrl,
-          outPath: actualOut,
-          tempDir: hlsTempDir,
-          headers: nativeHeaders,
-          concurrency: Math.min(8, matchedRule?.maxConnections || 6),
-          signal: nativeAbort.signal,
-          ffmpegPath,
-          isFfmpegOk: deps.isFfmpegOk(),
-          fetchFn: nativeFetch,
-          onLog: text => {
-            if (mainWindow && !mainWindow.isDestroyed()) {
-              mainWindow.webContents.send('download-log', { id, text });
-            }
-          },
-          onProgress: p => {
-            if (deps.pausingIds.has(id) || deps.cancelledIds.has(id)) return;
-            const mb = (p.totalBytes / (1024 * 1024)).toFixed(1);
-            if (mainWindow && !mainWindow.isDestroyed()) {
-              mainWindow.webContents.send('download-progress', {
-                id,
-                percent: p.percent,
-                total: `${mb} MB (${p.downloadedSegments}/${p.totalSegments})`,
-                speed: p.speed,
-                eta: '',
-                raw: `Chromium HLS: ${p.downloadedSegments}/${p.totalSegments} parça (${p.speed})`,
-              });
-            }
-            deps.onProgress?.({
-              id,
-              percent: p.percent,
-              speed: p.speed,
-              title: opts.title || rawFileName,
-            });
-          },
-        })
-          .then(res => {
-            try {
-              fs.rmSync(hlsTempDir, { recursive: true, force: true });
-            } catch {}
-            if (deps.cancelledIds.has(id)) {
-              deps.cancelledIds.delete(id);
-              deps.activeDownloads.delete(id);
-              deps.activeOpts.delete(id);
-              try {
-                if (fs.existsSync(res.filePath)) fs.unlinkSync(res.filePath);
-              } catch {}
-              deps.updatePowerSaveBlocker();
-              deps.processPending();
-              return;
-            }
-            resetRetryAttempts(id);
-            deps.activeDownloads.delete(id);
-            deps.activeOpts.delete(id);
-            deps.updatePowerSaveBlocker();
-            deps.addDownloadToHistory({
-              id,
-              url: nativeUrl,
-              title: opts.title || path.basename(res.filePath),
-              fileName: path.basename(res.filePath),
-              filePath: res.filePath,
-              fileSize: res.size,
-              date: Date.now(),
-            });
-            if (mainWindow && !mainWindow.isDestroyed()) {
-              const { payload } = buildFfmpegDonePayload(id, 0, outDir, res.filePath, res.size);
-              mainWindow.webContents.send('download-done', payload);
-            }
-            try {
-              const title = 'İndirme tamamlandı (VoltGet)';
-              const body = (opts.title || nativeUrl).slice(0, 60);
-              if (deps.notify) deps.notify(title, body, { jobId: id });
-              else new Notification({ title, body }).show();
-            } catch {}
-            deps.processPending();
-          })
-          .catch((err: any) => {
-            try {
-              fs.rmSync(hlsTempDir, { recursive: true, force: true });
-            } catch {}
-            if (deps.cancelledIds.has(id)) {
-              deps.cancelledIds.delete(id);
-              deps.activeDownloads.delete(id);
-              deps.activeOpts.delete(id);
-              deps.updatePowerSaveBlocker();
-              deps.processPending();
-              return;
-            }
-            if (deps.pausingIds.has(id)) {
-              deps.pausingIds.delete(id);
-              deps.activeDownloads.delete(id);
-              deps.activeOpts.delete(id);
-              deps.updatePowerSaveBlocker();
-              deps.processPending();
-              return;
-            }
-            const msg = String(err?.message || err);
-            log.warn('[VoltGet] native HLS failed', { id, error: msg });
-            // Kalıcı HTTP 403/404/410 veya DRM hatasında boşuna FFmpeg denemeden doğrudan anlamlı hatayı bildir
-            if (/HTTP\s+(403|404|410)|DRM/i.test(msg) || !deps.isFfmpegOk()) {
-              deps.activeDownloads.delete(id);
-              deps.activeOpts.delete(id);
-              deps.updatePowerSaveBlocker();
-              const friendly = /DRM/i.test(msg) ? msg : decodeFfmpegErrorCode(1, msg, nativeUrl);
-              if (mainWindow && !mainWindow.isDestroyed()) {
-                mainWindow.webContents.send('download-error', { id, error: friendly });
-                mainWindow.webContents.send('download-done', {
-                  id,
-                  code: 1,
-                  outDir,
-                  size: 0,
-                });
-              }
-              try {
-                if (deps.notify) deps.notify('İndirme hatası', friendly, { jobId: id });
-                else new Notification({ title: 'İndirme hatası', body: friendly }).show();
-              } catch {}
-              deps.processPending();
-              return;
-            }
-            if (mainWindow && !mainWindow.isDestroyed()) {
-              mainWindow.webContents.send('download-log', {
-                id,
-                text: `⚠️ Native HLS hatası (${msg.slice(0, 120)}) — FFmpeg motoruna geçiliyor...`,
-              });
-            }
-            runFfmpegFallbackNow();
-          });
+        launchNativeHlsThenFfmpeg(code);
         return;
       }
 

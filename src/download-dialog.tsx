@@ -284,6 +284,7 @@ function DialogApp() {
       const downloadOpts: any = {
         url: targetUrl,
         rawUrl: data.rawUrl || rawUrl,
+        type: data.type || undefined,
         outDir,
         title: finalTitle,
         pageUrl,
