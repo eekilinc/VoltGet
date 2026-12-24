@@ -122,6 +122,30 @@ export const AppConfigSchema = z.object({
     .default([]),
   fullscreenDnd: z.boolean().default(true),
   miniModeEnabled: z.boolean().default(false),
+  // 15. v1.6.0 Pro: Otomatik Arşiv Çıkarma, Debrid, Uzaktan Erişim / aria2 RPC
+  autoExtractArchives: z.boolean().default(false),
+  archiveDeleteAfterExtract: z.boolean().default(false),
+  archivePasswords: z.array(z.string()).default([]),
+  debrid: z
+    .object({
+      enabled: z.boolean().default(false),
+      provider: z.enum(['realdebrid', 'alldebrid', 'premiumize', 'torbox']).default('realdebrid'),
+      apiKey: z.string().default(''),
+    })
+    .default({
+      enabled: false,
+      provider: 'realdebrid',
+      apiKey: '',
+    }),
+  remoteServer: z
+    .object({
+      enabled: z.boolean().default(false),
+      port: z.number().int().min(1024).max(65535).default(6800),
+    })
+    .default({
+      enabled: false,
+      port: 6800,
+    }),
 });
 
 export type AppConfig = z.infer<typeof AppConfigSchema>;

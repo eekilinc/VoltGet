@@ -98,7 +98,10 @@ export default function NewDownloadModal({
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [mirrorUrlsText, setMirrorUrlsText] = useState('');
   const [expectedHash, setExpectedHash] = useState('');
-  const [hashAlgorithm, setHashAlgorithm] = useState<'sha256' | 'md5' | 'sha1'>('sha256');
+  const [hashAlgorithm, setHashAlgorithm] = useState<
+    'crc32' | 'md5' | 'sha1' | 'sha256' | 'sha512'
+  >('sha256');
+  const [useDebrid, setUseDebrid] = useState(false);
   const [targetDir, setTargetDir] = useState(outDir);
   // Paket 2: Video Seçenekleri
   const [clipStart, setClipStart] = useState('');
@@ -229,6 +232,7 @@ export default function NewDownloadModal({
         container: !asAudio ? container : undefined,
         embedThumbnail: embedThumbnail || undefined,
         isLive: info?.isLive || undefined,
+        useDebrid: useDebrid || undefined,
       });
       toast.success(t('statusDownloading') || 'İndirme kuyruğa eklendi');
       onClose();
@@ -1530,8 +1534,10 @@ export default function NewDownloadModal({
                           }}
                         >
                           <option value="sha256">SHA-256</option>
-                          <option value="md5">MD5</option>
+                          <option value="sha512">SHA-512</option>
                           <option value="sha1">SHA-1</option>
+                          <option value="md5">MD5</option>
+                          <option value="crc32">CRC32</option>
                         </select>
                         <input
                           type="text"
@@ -1551,6 +1557,26 @@ export default function NewDownloadModal({
                         />
                       </div>
                     </div>
+
+                    {/* Debrid ile Çöz */}
+                    <label
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 8,
+                        fontSize: 11,
+                        fontWeight: 600,
+                        color: 'var(--text)',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={useDebrid}
+                        onChange={e => setUseDebrid(e.target.checked)}
+                      />
+                      <span>⚡ Debrid hesabı ile doğrudan yüksek hızlı linke çöz</span>
+                    </label>
                   </div>
                 )}
               </div>
@@ -1578,7 +1604,7 @@ export default function NewDownloadModal({
                   fontFamily: 'monospace',
                 }}
               />
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
                 <label
                   style={{
                     display: 'flex',
@@ -1595,6 +1621,31 @@ export default function NewDownloadModal({
                   />
                   <span>Tümünü MP3 / Ses Olarak İndir</span>
                 </label>
+                <div style={{ flex: 1 }} />
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const r = await window.api?.importIdmList?.();
+                    if (r && !r.canceled && r.items.length > 0) {
+                      setBatchText(prev =>
+                        [prev.trim(), ...r.items.map(x => x.url)].filter(Boolean).join('\n')
+                      );
+                      toast.success(`${r.items.length} bağlantı IDM/dosyadan eklendi`);
+                    }
+                  }}
+                  style={{
+                    padding: '6px 12px',
+                    borderRadius: 8,
+                    border: '1px solid var(--border)',
+                    background: 'var(--panel-2)',
+                    color: 'var(--text)',
+                    fontSize: 11,
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                  }}
+                >
+                  📥 IDM (.ef2 / .txt) İçe Aktar
+                </button>
               </div>
             </div>
           ) : (
@@ -1647,6 +1698,61 @@ export default function NewDownloadModal({
                     <Sparkles size={14} />
                   )}
                   <span>{grabLoading ? 'Taranıyor...' : 'Sayfayı Tara'}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={grabLoading || !grabUrl.trim()}
+                  onClick={async () => {
+                    const u = grabUrl.trim();
+                    if (!u || !window.api?.grabGallery) return;
+                    setError('');
+                    setGrabLoading(true);
+                    setGrabResult(null);
+                    try {
+                      const res = await window.api.grabGallery(u);
+                      if (!res.ok) {
+                        setError(res.error || 'Galeri taranamadı');
+                      } else {
+                        const mapped = {
+                          pageUrl: u,
+                          pageTitle: `${res.title} (${res.source})`,
+                          sourceType: 'webpage',
+                          items: res.items.map(it => ({
+                            url: it.url,
+                            name: it.filename,
+                            ext: it.filename.split('.').pop() || 'jpg',
+                            category: it.kind === 'video' ? 'video' : 'image',
+                          })),
+                        };
+                        setGrabResult(mapped);
+                        setGrabCategory('all');
+                        setSelectedGrabUrls(new Set(mapped.items.map(i => i.url)));
+                        toast.success(
+                          `Galeri tarandı (${res.source}): ${mapped.items.length} medya bulundu`
+                        );
+                      }
+                    } catch (e: any) {
+                      setError(String(e?.message || e));
+                    } finally {
+                      setGrabLoading(false);
+                    }
+                  }}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    padding: '0 12px',
+                    borderRadius: 10,
+                    border: '1px solid var(--border)',
+                    background: 'var(--panel-2)',
+                    color: 'var(--text)',
+                    fontSize: 12,
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                  }}
+                  title="gallery-dl veya yerleşik yüksek çözünürlüklü galeri tarayıcısı"
+                >
+                  <span>🖼️ Galeri</span>
                 </button>
               </div>
 

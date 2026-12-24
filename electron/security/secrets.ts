@@ -1,6 +1,6 @@
 import { safeStorage } from 'electron';
 
-const secretKey = /^(password|cookie|authorization|token)$/i;
+const secretKey = /^(password|cookie|authorization|token|apiKey)$/i;
 type Envelope = { $voltgetSecret: string };
 const cache = new Map<string, Envelope>();
 

@@ -1,4 +1,3 @@
-import crypto from 'crypto';
 import fs from 'fs';
 import http from 'http';
 import https from 'https';
@@ -6,6 +5,7 @@ import path from 'path';
 import { Transform } from 'stream';
 import { pipeline } from 'stream/promises';
 import { setTimeout as delay } from 'timers/promises';
+import { verifyFileChecksum, type ChecksumAlgorithm } from '../utils/checksum.js';
 import { resetRetryAttempts, scheduleRetry, type RetryPolicy } from './retry.js';
 import {
   commitDownload,
@@ -26,7 +26,7 @@ export interface HttpDownloadOptions {
   url: string;
   mirrors?: string[];
   expectedHash?: string;
-  hashAlgorithm?: 'sha256' | 'md5' | 'sha1';
+  hashAlgorithm?: ChecksumAlgorithm;
   cookie?: string;
   speedLimitKB?: number;
   title?: string;
@@ -344,13 +344,22 @@ async function runDownload(
 
             for (const targetUrl of candidateUrls) {
               try {
+                const isSameOriginAsPrimary = (() => {
+                  try {
+                    return new URL(targetUrl).origin === new URL(opts.url).origin;
+                  } catch {
+                    return targetUrl === opts.url;
+                  }
+                })();
                 res = await request(
                   targetUrl,
                   'GET',
                   {
                     ...headers,
                     Range: `bytes=${actualStart}-${end}`,
-                    ...(metadata.validator ? { 'If-Range': metadata.validator } : {}),
+                    ...(metadata.validator && isSameOriginAsPrimary
+                      ? { 'If-Range': metadata.validator }
+                      : {}),
                   },
                   deps,
                   partAbort.signal
@@ -496,18 +505,12 @@ async function runDownload(
 
     if (opts.expectedHash) {
       try {
-        const hashStream = crypto.createHash(opts.hashAlgorithm || 'sha256');
-        const fileStream = fs.createReadStream(outPath);
-        for await (const chunk of fileStream) {
-          hashStream.update(chunk);
-        }
-        const calculated = hashStream.digest('hex');
-        const matches = calculated.toLowerCase() === opts.expectedHash.trim().toLowerCase();
+        const res = await verifyFileChecksum(outPath, opts.expectedHash, opts.hashAlgorithm);
         deps.send('download-log', {
           id,
-          text: matches
-            ? `✓ Bütünlük doğrulandı (${(opts.hashAlgorithm || 'sha256').toUpperCase()}): ${calculated}`
-            : `⚠️ DİKKAT: Hash uyuşmuyor! Beklenen: ${opts.expectedHash}, Hesaplanan: ${calculated}`,
+          text: res.matched
+            ? `✓ Bütünlük doğrulandı (${res.algorithm.toUpperCase()}): ${res.actual}`
+            : `⚠️ DİKKAT: Hash uyuşmuyor (${res.algorithm.toUpperCase()})! Beklenen: ${res.expected}, Hesaplanan: ${res.actual}`,
         });
       } catch (hErr) {
         deps.send('download-log', {

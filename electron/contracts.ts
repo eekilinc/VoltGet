@@ -4,7 +4,9 @@ export interface DownloadOptions {
   url: string;
   mirrors?: string[];
   expectedHash?: string;
-  hashAlgorithm?: 'sha256' | 'md5' | 'sha1';
+  hashAlgorithm?: 'crc32' | 'md5' | 'sha1' | 'sha256' | 'sha512';
+  selectedTorrentFiles?: number[];
+  useDebrid?: boolean;
   title?: string;
   filename?: string;
   outDir?: string;
@@ -212,6 +214,120 @@ export interface DesktopApi {
   getDownloadStats(): Promise<DownloadStats>;
   exportSettings(): Promise<{ canceled: boolean; filePath?: string }>;
   importSettings(): Promise<{ canceled: boolean; config?: AppConfig }>;
+  verifyChecksum(payload: {
+    filePath: string;
+    expected: string;
+    algorithm?: 'crc32' | 'md5' | 'sha1' | 'sha256' | 'sha512';
+  }): Promise<{
+    ok: boolean;
+    matched: boolean;
+    algorithm: string;
+    expected: string;
+    actual: string;
+    error?: string;
+  }>;
+  extractArchive(payload: {
+    archivePath: string;
+    targetDir?: string;
+    deleteArchive?: boolean;
+  }): Promise<{
+    ok: boolean;
+    extractedDir?: string;
+    toolUsed?: string;
+    usedPassword?: boolean;
+    error?: string;
+  }>;
+  importIdmList(): Promise<{
+    canceled: boolean;
+    filePath?: string;
+    items: Array<{
+      url: string;
+      referer?: string;
+      cookie?: string;
+      userAgent?: string;
+      filename?: string;
+    }>;
+  }>;
+  exportListBackup(): Promise<{
+    canceled: boolean;
+    filePath?: string;
+    historyCount?: number;
+    queueCount?: number;
+  }>;
+  importListBackup(): Promise<{
+    canceled: boolean;
+    addedHistory?: number;
+    addedQueue?: number;
+  }>;
+  runDiagnostics(): Promise<{
+    appVersion: string;
+    platform: string;
+    ytdlpPath: string;
+    ytdlpVersion: string;
+    ytdlpImpersonate: boolean;
+    ffmpegOk: boolean;
+    ffmpegPath: string;
+    sevenZipPath: string;
+    aria2Path: string;
+    galleryDlOk: boolean;
+    extensionConnected: boolean;
+    proxyMode: string;
+    remoteServer: {
+      running: boolean;
+      port: number;
+      token: string;
+      urls: string[];
+      rpcEndpoint: string;
+    };
+    logPath: string;
+    logTail: string;
+  }>;
+  clearDiagnosticsLog(): Promise<{ ok: boolean; error?: string }>;
+  openLogFolder(): Promise<{ ok: boolean; error?: string }>;
+  testDebrid(payload: {
+    provider: 'realdebrid' | 'alldebrid' | 'premiumize' | 'torbox';
+    apiKey: string;
+  }): Promise<{
+    ok: boolean;
+    username?: string;
+    plan?: string;
+    expiresAt?: string;
+    error?: string;
+  }>;
+  unrestrictDebrid(payload: { url: string; password?: string }): Promise<{
+    ok: boolean;
+    url?: string;
+    filename?: string;
+    fileSize?: number;
+    host?: string;
+    error?: string;
+  }>;
+  grabGallery(url: string): Promise<{
+    ok: boolean;
+    source: 'gallery-dl' | 'builtin';
+    title: string;
+    items: Array<{ url: string; filename: string; kind: 'image' | 'video' }>;
+    error?: string;
+  }>;
+  getRssFeeds(): Promise<any[]>;
+  saveRssFeeds(feeds: any[]): Promise<any[]>;
+  pollRssNow(feedId?: string): Promise<{ feeds: any[]; totalMatched: number }>;
+  getRemoteStatus(): Promise<{
+    running: boolean;
+    port: number;
+    token: string;
+    urls: string[];
+    rpcEndpoint: string;
+  }>;
+  toggleRemoteServer(payload: { enabled: boolean; port?: number }): Promise<{
+    running: boolean;
+    port: number;
+    token: string;
+    urls: string[];
+    rpcEndpoint: string;
+    error?: string;
+  }>;
+  inspectTorrent(source: string): Promise<any>;
   onOpenLinkGrabber: Listen<{ url: string; filterCategory?: string }>;
   toggleMiniMode(show?: boolean): Promise<{ visible: boolean }>;
   getMiniModeState(): Promise<{ visible: boolean }>;

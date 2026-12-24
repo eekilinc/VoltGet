@@ -1,5 +1,5 @@
 import { ChildProcess, execSync, spawn } from 'child_process';
-import { app, BrowserWindow, ipcMain, Tray } from 'electron';
+import { app, BrowserWindow, ipcMain, shell, Tray } from 'electron';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -15,6 +15,7 @@ import { createMiniWindowController } from './app/miniWindow.js';
 import { createNotificationHelper } from './app/notifications.js';
 import { createTrayController } from './app/tray.js';
 import { createDialogWindowFactory, createMainWindowFactory } from './app/windows.js';
+import { parseCliArgs } from './cli.js';
 import { categorizeFile } from './categories.js';
 import type { AppConfig } from './config/schema.js';
 import {
@@ -23,17 +24,25 @@ import {
   defaultConfig as zodDefaultConfig,
 } from './config/schema.js';
 import { createConflictManager } from './conflicts.js';
+import { unrestrictDebridLink } from './downloader/debrid.js';
 import {
   HttpDownloadController,
   runMultiPartHttpDownload as runMultiPartHttpDownloadMod,
 } from './downloader/http.js';
 import { createDownloadOrchestrator } from './downloader/orchestrator.js';
 import { cancelScheduledRetry, getRetryPolicyFrom } from './downloader/retry.js';
+import {
+  findAria2c,
+  isTorrentOrMagnet,
+  parseMagnetUri,
+  startAria2TorrentDownload,
+} from './downloader/torrent.js';
 import { registerAnalyzeIpc } from './ipc/analyze.js';
 import { registerDialogIpc } from './ipc/dialog.js';
 import { registerExtensionIpc } from './ipc/extension.js';
 import { registerFileIpc } from './ipc/files.js';
 import { registerMiscIpc } from './ipc/misc.js';
+import { registerProFeaturesIpc } from './ipc/proFeatures.js';
 import { registerQueueIpc } from './ipc/queue.js';
 import { registerToolsIpc } from './ipc/tools.js';
 import { registerZipIpc } from './ipc/zip.js';
@@ -44,9 +53,11 @@ import {
   updatePowerSaveBlocker as updatePowerUtil,
 } from './power.js';
 import { applyProxyEnv, applySessionProxy, getProxyAgent } from './proxy.js';
+import { createRssManager } from './rss.js';
 import { createScheduler } from './scheduler.js';
 import { getExtensionToken } from './security/extensionAuth.js';
 import { redactSecrets } from './security/secrets.js';
+import { createRemoteServer } from './server/remoteServer.js';
 import { createSniffHandler } from './server/sniffHandler.js';
 import { createSniffServer } from './server/sniffServer.js';
 import { createVideoLookupService } from './server/videoLookup.js';
@@ -60,9 +71,11 @@ import {
   recoverInterruptedQueue,
   removeDownloadFromHistory as removeHistoryUtil,
   saveConfig as saveConfigUtil,
+  saveHistory as saveHistoryUtil,
   saveQueue as saveQueueUtil,
   syncHistoryFromQueue as syncHistoryUtil,
 } from './store.js';
+import { extractArchiveFile, isExtractableArchive } from './utils/archiveExtract.js';
 import { checkForUpdates, quitAndInstallUpdate, setupAutoUpdater } from './updater.js';
 import {
   ensureBinDirOnPath,
@@ -570,8 +583,37 @@ if (!gotTheLock) {
   log.info('[VoltGet] Another instance is already running. Focusing existing window...');
   app.quit();
 } else {
-  app.on('second-instance', () => {
+  const enqueueCliDownload = (argv: string[]) => {
+    const cmd = parseCliArgs(argv);
+    if (!cmd) return;
+    const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    const opts = {
+      url: cmd.url,
+      outDir: cmd.outDir || getDefaultDownloadDir(),
+      filename: cmd.filename,
+      expectedHash: cmd.expectedHash,
+      referer: cmd.referer,
+      title: cmd.filename || cmd.url.split('/').pop()?.split('?')[0] || 'CLI İndirme',
+    };
+    if (!canStart()) {
+      pendingQueue.push({ id, opts });
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('download-queued', {
+          id,
+          opts,
+          position: pendingQueue.length,
+        });
+      }
+    } else {
+      void doStartDownload(id, opts).catch(e =>
+        log.error('[VoltGet] CLI download failed', { error: String(e) })
+      );
+    }
+  };
+
+  app.on('second-instance', (_event, argv) => {
     notificationHelper.focusMainWindow({ switchToDownloads: true });
+    enqueueCliDownload(argv);
   });
 
   const clipboardWatcher = createClipboardWatcher({
@@ -733,6 +775,11 @@ if (!gotTheLock) {
     }
     setInterval(syncMiniWindowState, 700);
     startClipboardWatcher();
+    rssManager.start();
+    if (appConfig.remoteServer?.enabled) {
+      void remoteServer.start(appConfig.remoteServer.port || 6800);
+    }
+    setTimeout(() => enqueueCliDownload(process.argv), 1200);
   });
 
   app.on('window-all-closed', () => {
@@ -747,6 +794,8 @@ if (!gotTheLock) {
   let queueFlushedForQuit = false;
   app.on('before-quit', event => {
     isQuitting = true;
+    rssManager.stop();
+    void remoteServer.stop();
     if (!queueFlushedForQuit) {
       event.preventDefault();
       void flushQueue()
@@ -913,9 +962,233 @@ const orchestrator = createDownloadOrchestrator({
   },
 });
 
+function getExtraBinDirs(): string[] {
+  const dirs: string[] = [];
+  try {
+    dirs.push(path.join(path.dirname(app.getPath('exe')), 'bin'));
+    dirs.push(path.join(process.resourcesPath || '', 'bin'));
+  } catch {}
+  dirs.push(path.join(__dirname, '..', '..', 'bin'));
+  return dirs.filter(Boolean);
+}
+
 async function doStartDownload(id: string, opts: any) {
+  // 1. BitTorrent / Magnet akışı (aria2c motoru)
+  if (opts?.url && isTorrentOrMagnet(String(opts.url))) {
+    const aria2Path = findAria2c(getExtraBinDirs());
+    const outDir = opts.outDir || getDefaultDownloadDir();
+    ensureDir(outDir);
+    const title =
+      opts.title ||
+      (/^magnet:\?/i.test(opts.url)
+        ? parseMagnetUri(opts.url).name
+        : path.basename(opts.url, '.torrent'));
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('download-started', {
+        id,
+        opts: { ...opts, title },
+        outDir,
+      });
+      mainWindow.webContents.send('switch-to-download-tab');
+    }
+    if (!aria2Path) {
+      const msg =
+        'BitTorrent / Magnet indirmek için aria2c bulunamadı. Kurulum: winget install aria2.aria2';
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('download-error', { id, error: msg });
+        mainWindow.webContents.send('download-done', { id, code: 1, outDir, size: 0 });
+      }
+      processPending();
+      return;
+    }
+    activeOpts.set(id, { ...opts, title, outDir });
+    updatePowerSaveBlocker();
+    const ctrl = startAria2TorrentDownload({
+      aria2Path,
+      source: String(opts.url),
+      outDir,
+      selectedIndices: Array.isArray(opts.selectedTorrentFiles)
+        ? opts.selectedTorrentFiles
+        : undefined,
+      speedLimitKB: opts.speedLimitKB ?? appConfig.speedLimitKB,
+      onProgress: p => {
+        miniProgressMap.set(id, { percent: p.percent, speed: p.speed, title });
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('download-progress', { id, ...p, title });
+        }
+      },
+      onLog: text => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('download-log', { id, text });
+        }
+      },
+      onDone: code => {
+        activeDownloads.delete(id);
+        activeOpts.delete(id);
+        miniProgressMap.delete(id);
+        updatePowerSaveBlocker();
+        if (code === 0) {
+          addDownloadToHistory({
+            id,
+            url: opts.url,
+            title,
+            fileName: title,
+            filePath: outDir,
+            fileSize: 0,
+            date: Date.now(),
+          });
+          showAppNotification('Torrent tamamlandı (VoltGet)', title.slice(0, 60), { jobId: id });
+        } else if (!cancelledIds.has(id) && !pausingIds.has(id)) {
+          showAppNotification('Torrent hatası', `${title.slice(0, 40)} (kod ${code})`, {
+            jobId: id,
+          });
+        }
+        cancelledIds.delete(id);
+        pausingIds.delete(id);
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('download-done', {
+            id,
+            code,
+            outDir,
+            filePath: code === 0 ? outDir : undefined,
+            fileName: title,
+            size: 0,
+          });
+        }
+        processPending();
+      },
+    });
+    activeDownloads.set(id, ctrl);
+    return;
+  }
+
+  // 2. Debrid (Real-Debrid / AllDebrid / Premiumize / TorBox) otomatik link çözümü
+  if (
+    opts?.url &&
+    /^https?:\/\//i.test(opts.url) &&
+    !/youtube\.com|youtu\.be|tiktok\.com|instagram\.com/i.test(opts.url) &&
+    (opts.useDebrid || appConfig.debrid?.enabled) &&
+    appConfig.debrid?.apiKey
+  ) {
+    try {
+      const unlocked = await unrestrictDebridLink({
+        provider: appConfig.debrid.provider || 'realdebrid',
+        apiKey: appConfig.debrid.apiKey,
+        url: opts.url,
+      });
+      if (unlocked.ok && unlocked.url) {
+        log.info('[VoltGet] Debrid unrestricted link', {
+          provider: appConfig.debrid.provider,
+          host: unlocked.host,
+        });
+        opts = {
+          ...opts,
+          url: unlocked.url,
+          filename: opts.filename || unlocked.filename,
+          title: opts.title || unlocked.filename,
+          isHttp: true,
+        };
+      }
+    } catch {}
+  }
+
   return orchestrator.doStartDownload(id, opts);
 }
+
+const rssManager = createRssManager({
+  storageDir: (() => {
+    try {
+      return app.getPath('userData');
+    } catch {
+      return process.cwd();
+    }
+  })(),
+  onEnqueue: entry => {
+    const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    const opts = {
+      url: entry.url,
+      title: entry.title,
+      outDir: entry.outDir || getDefaultDownloadDir(),
+    };
+    if (!canStart()) {
+      pendingQueue.push({ id, opts });
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('download-queued', {
+          id,
+          opts,
+          position: pendingQueue.length,
+        });
+      }
+    } else {
+      void doStartDownload(id, opts).catch(e =>
+        log.error('[VoltGet] RSS enqueue failed', { error: String(e) })
+      );
+    }
+  },
+});
+
+const remoteServer = createRemoteServer({
+  getToken: () => getExtensionToken().slice(0, 24),
+  getAppVersion: () => app.getVersion(),
+  getJobs: () => {
+    const stored = loadQueue();
+    return stored.slice(0, 80).map((j: any) => ({
+      id: String(j.id || ''),
+      url: String(j.url || ''),
+      title: String(j.title || j.fileName || j.url || ''),
+      status: String(j.status || 'done'),
+      percent: Number(j.percent || 0),
+      speed: String(j.speed || ''),
+      total: String(j.total || ''),
+      filePath: j.filePath,
+    }));
+  },
+  onAddUri: async (url, extra) => {
+    const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    const opts = {
+      url,
+      outDir: extra?.outDir || getDefaultDownloadDir(),
+      filename: extra?.filename,
+      title: extra?.filename || url.split('/').pop()?.split('?')[0] || 'Uzaktan İndirme',
+    };
+    if (!canStart()) {
+      pendingQueue.push({ id, opts });
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('download-queued', {
+          id,
+          opts,
+          position: pendingQueue.length,
+        });
+      }
+    } else {
+      void doStartDownload(id, opts).catch(e =>
+        log.error('[VoltGet] Remote add failed', { error: String(e) })
+      );
+    }
+    return id;
+  },
+  onPause: async id => {
+    const dl = activeDownloads.get(id);
+    if (dl) {
+      pausingIds.add(id);
+      await dl.pause();
+    }
+  },
+  onResume: async id => {
+    const saved = pausedDownloads.get(id);
+    if (saved) {
+      pausedDownloads.delete(id);
+      await doStartDownload(id, saved);
+    }
+  },
+  onCancel: async id => {
+    const dl = activeDownloads.get(id);
+    if (dl) {
+      cancelledIds.add(id);
+      await dl.kill();
+    }
+  },
+});
 
 registerQueueIpc({
   activeDownloads,
@@ -1001,6 +1274,28 @@ registerZipIpc({
   loadHistory,
 });
 
+registerProFeaturesIpc({
+  getAppConfig: () => appConfig,
+  saveAppConfig: (cfg: any) => {
+    appConfig = mergeWithDefaults(cfg) as unknown as AppConfig;
+    saveConfig(appConfig);
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('config-changed', appConfig);
+    }
+  },
+  loadHistory,
+  saveHistory: (items: any[]) => saveHistoryUtil(items),
+  loadQueue,
+  saveQueue,
+  getDefaultDir: getDefaultDownloadDir,
+  findYtDlp,
+  getFfmpegPath: () => ffmpegPath,
+  getExtensionConnectedCount,
+  getExtraBinDirs,
+  rssManager,
+  remoteServer,
+});
+
 function getExtensionDir(targetBrowser?: string): string {
   const isFirefox = (targetBrowser || '').toLowerCase().includes('firefox');
   const folderName = isFirefox ? 'extension-firefox' : 'extension';
@@ -1049,12 +1344,30 @@ function httpDeps() {
     getRetryPolicy: () => getRetryPolicyFrom(appConfig),
     getProxyAgent: () => getProxyAgent(appConfig.proxy as any),
     getRequestTimeoutMs: () => appConfig.requestTimeoutMs || 30000,
-    onFileCompleted: (jobId: string, fp: string) =>
+    onFileCompleted: (jobId: string, fp: string) => {
       maybeVirusScan(fp, !!appConfig.virusScanEnabled, text => {
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('download-log', { id: jobId, text });
         }
-      }),
+      });
+      if (appConfig.autoExtractArchives && isExtractableArchive(fp)) {
+        void extractArchiveFile({
+          archivePath: fp,
+          passwords: appConfig.archivePasswords || [],
+          deleteArchive: !!appConfig.archiveDeleteAfterExtract,
+          trashFile: p => shell.trashItem(p),
+        }).then(res => {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('download-log', {
+              id: jobId,
+              text: res.ok
+                ? `📦 Arşiv otomatik çıkarıldı (${res.toolUsed}): ${res.extractedDir}`
+                : `⚠️ Arşiv otomatik çıkarılamadı: ${res.error}`,
+            });
+          }
+        });
+      }
+    },
     resolveConflictPath: (p: string) => conflictManager.resolveConflictPath(p),
     updatePowerSaveBlocker,
     processPending,

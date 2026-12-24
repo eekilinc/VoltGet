@@ -55,7 +55,9 @@ export default function DownloadInspector({
   // Checksum / Bütünlük Kontrolü Durumları
   const initialComputedHash = (job as { computedHash?: string } | null)?.computedHash || '';
   const initialExpectedHash = job?.opts?.expectedHash || '';
-  const [hashAlgo, setHashAlgo] = useState<'sha256' | 'md5' | 'sha1'>('sha256');
+  const [hashAlgo, setHashAlgo] = useState<'crc32' | 'md5' | 'sha1' | 'sha256' | 'sha512'>(
+    'sha256'
+  );
   const [computedHash, setComputedHash] = useState<string>(initialComputedHash);
   const [isComputingHash, setIsComputingHash] = useState(false);
   const [verifyInput, setVerifyInput] = useState<string>(initialExpectedHash);
@@ -64,6 +66,7 @@ export default function DownloadInspector({
   const [refreshUrlInput, setRefreshUrlInput] = useState('');
   const [refreshingUrl, setRefreshingUrl] = useState(false);
   const [verifyingZip, setVerifyingZip] = useState(false);
+  const [extractingArchive, setExtractingArchive] = useState(false);
 
   // Reset checksum & refresh state when switching between different downloads
   useEffect(() => {
@@ -114,13 +117,31 @@ export default function DownloadInspector({
     }
     setIsComputingHash(true);
     try {
-      const res: any = await window.api?.computeFileHash?.(job.filePath, hashAlgo);
-      if (res?.hash) {
-        setComputedHash(res.hash);
-        toast.success(`${hashAlgo.toUpperCase()} hash hesaplandı`);
-      } else if (typeof res === 'string') {
-        setComputedHash(res);
-        toast.success(`${hashAlgo.toUpperCase()} hash hesaplandı`);
+      if (window.api?.verifyChecksum) {
+        const res = await window.api.verifyChecksum({
+          filePath: job.filePath,
+          expected: verifyInput.trim(),
+          algorithm: verifyInput.trim() ? undefined : hashAlgo,
+        });
+        if (res?.ok && res.actual) {
+          setComputedHash(res.actual);
+          setHashAlgo((res.algorithm as any) || hashAlgo);
+          if (verifyInput.trim()) {
+            if (res.matched) toast.success(`${res.algorithm.toUpperCase()} doğrulandı ✓`);
+            else toast.error(`${res.algorithm.toUpperCase()} uyuşmuyor!`);
+          } else {
+            toast.success(`${res.algorithm.toUpperCase()} hash hesaplandı`);
+          }
+        } else if (res?.error) {
+          toast.error(res.error);
+        }
+      } else {
+        const fallbackAlgo = hashAlgo === 'crc32' || hashAlgo === 'sha512' ? 'sha256' : hashAlgo;
+        const res: any = await window.api?.computeFileHash?.(job.filePath, fallbackAlgo);
+        if (res?.hash) {
+          setComputedHash(res.hash);
+          toast.success(`${fallbackAlgo.toUpperCase()} hash hesaplandı`);
+        }
       }
     } catch (e: any) {
       toast.error(String(e?.message || e));
@@ -610,8 +631,10 @@ export default function DownloadInspector({
                   }}
                 >
                   <option value="sha256">SHA-256</option>
-                  <option value="md5">MD5</option>
+                  <option value="sha512">SHA-512</option>
                   <option value="sha1">SHA-1</option>
+                  <option value="md5">MD5</option>
+                  <option value="crc32">CRC32</option>
                 </select>
 
                 <button
@@ -1034,6 +1057,47 @@ export default function DownloadInspector({
               <span>Önizle</span>
             </button>
           )}
+
+          {job.status === 'done' &&
+            job.filePath &&
+            /\.(zip|7z|rar|tar|tgz|tar\.gz|tar\.bz2|tar\.xz)$/i.test(job.filePath) && (
+              <button
+                type="button"
+                disabled={extractingArchive}
+                onClick={async () => {
+                  setExtractingArchive(true);
+                  try {
+                    const res = await window.api?.extractArchive?.({ archivePath: job.filePath! });
+                    if (res?.ok) {
+                      toast.success(`Arşiv çıkarıldı (${res.toolUsed}) → ${res.extractedDir}`);
+                      if (res.extractedDir) window.api?.openFolder?.(res.extractedDir);
+                    } else {
+                      toast.error(res?.error || 'Arşiv çıkarılamadı');
+                    }
+                  } catch (e: any) {
+                    toast.error(String(e?.message || e));
+                  } finally {
+                    setExtractingArchive(false);
+                  }
+                }}
+                title="ZIP / 7z / RAR / TAR arşivini alt klasöre çıkar"
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  padding: '6px 12px',
+                  borderRadius: 6,
+                  border: '1px solid var(--border)',
+                  background: 'var(--panel-2)',
+                  color: 'var(--text)',
+                  fontSize: 11,
+                  fontWeight: 700,
+                }}
+              >
+                <FolderOpen size={13} />
+                <span>{extractingArchive ? 'Çıkarılıyor...' : 'Arşivi Çıkar'}</span>
+              </button>
+            )}
 
           {job.status === 'done' && job.filePath && /\.zip$/i.test(job.filePath) && (
             <button

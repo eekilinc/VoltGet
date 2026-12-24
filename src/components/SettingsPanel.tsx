@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useAppSettings } from '../context/AppSettingsContext';
 import { useToast } from '../context/ToastContext';
+import ProFeaturesSettings from './ProFeaturesSettings';
 import { ACCENTS, AccentColor, ThemeMode } from '../theme';
 import { LANGS, Lang } from '../i18n';
 import { formatBytes } from '../utils/speed';
@@ -2189,6 +2190,8 @@ export default function SettingsPanel() {
           </div>
         )}
       </div>
+
+      {cfg && <ProFeaturesSettings cfg={cfg} saveCfg={saveCfg} inputStyle={inputStyle} />}
     </div>
   );
 }
