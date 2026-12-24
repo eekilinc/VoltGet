@@ -23,7 +23,28 @@ function currentDirname(): string {
   }
 }
 
+let cachedResolvedYtDlp: { path: string; at: number } | null = null;
+
 export function resolveYtDlpPath(overrides?: {
+  isPackaged?: boolean;
+  exeDir?: string;
+  cwd?: string;
+  dirname?: string;
+}): string {
+  if (
+    !overrides &&
+    cachedResolvedYtDlp &&
+    Date.now() - cachedResolvedYtDlp.at < 5 * 60 * 1000 &&
+    (cachedResolvedYtDlp.path === 'yt-dlp' || isValidExecutable(cachedResolvedYtDlp.path))
+  ) {
+    return cachedResolvedYtDlp.path;
+  }
+  const resolved = resolveYtDlpPathUncached(overrides);
+  if (!overrides) cachedResolvedYtDlp = { path: resolved, at: Date.now() };
+  return resolved;
+}
+
+function resolveYtDlpPathUncached(overrides?: {
   isPackaged?: boolean;
   exeDir?: string;
   cwd?: string;

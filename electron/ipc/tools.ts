@@ -1,8 +1,27 @@
 import { ipcMain } from 'electron';
-import { execSync } from 'child_process';
+import { execFile } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import https from 'https';
+import { promisify } from 'util';
+
+const execFileAsync = promisify(execFile);
+
+async function runQuickCommand(
+  bin: string,
+  args: string[],
+  timeoutMs = 5000
+): Promise<{ ok: boolean; stdout: string }> {
+  try {
+    const { stdout } = await execFileAsync(bin, args, {
+      timeout: timeoutMs,
+      windowsHide: true,
+    });
+    return { ok: true, stdout: String(stdout || '').trim() };
+  } catch {
+    return { ok: false, stdout: '' };
+  }
+}
 
 export function registerToolsIpc(deps: {
   getYtDlpPath: () => string;
@@ -16,30 +35,48 @@ export function registerToolsIpc(deps: {
   isPackaged: boolean;
   exeDir: string;
 }) {
-  ipcMain.handle('get-yt-dlp-status', async () => {
+  let cachedStatus: {
+    at: number;
+    data: {
+      binExists: boolean;
+      pathExists: boolean;
+      ytDlpPath: string;
+      ffmpegOk: boolean;
+      ffmpegPath: string;
+      ffmpegHint: string;
+      ytdlpVer: string;
+    };
+  } | null = null;
+  const STATUS_TTL_MS = 5 * 60 * 1000;
+
+  async function computeToolsStatus(force = false) {
+    if (!force && cachedStatus && Date.now() - cachedStatus.at < STATUS_TTL_MS) {
+      return cachedStatus.data;
+    }
     const ytDlpPath = deps.getYtDlpPath();
     const ffmpegPath = deps.getFfmpegPath();
     const binExists = fs.existsSync(ytDlpPath);
-    let pathExists = false;
-    try {
-      execSync('yt-dlp --version', { stdio: 'ignore' });
-      pathExists = true;
-    } catch {}
-    let ffmpegOk = false;
-    try {
-      execSync(`"${ffmpegPath}" -version`, { stdio: 'ignore' });
-      ffmpegOk = true;
-    } catch {}
-    let ytdlpVer = '';
-    try {
-      ytdlpVer = execSync(`"${deps.findYtDlp()}" --version`, { encoding: 'utf-8' }).trim();
-    } catch {}
+    const resolvedYtDlp = deps.findYtDlp();
+
+    // Tüm harici ikili kontrollerini ana iş parçacığını HİÇ dondurmadan paralel asenkron çalıştır!
+    const [ytRes, pathRes, ffRes] = await Promise.all([
+      runQuickCommand(resolvedYtDlp, ['--version'], 6000),
+      resolvedYtDlp === 'yt-dlp'
+        ? Promise.resolve({ ok: false, stdout: '' })
+        : runQuickCommand('yt-dlp', ['--version'], 4000),
+      runQuickCommand(ffmpegPath, ['-version'], 4000),
+    ]);
+
+    const ytdlpVer = ytRes.stdout || pathRes.stdout || '';
+    const pathExists = pathRes.ok || (resolvedYtDlp === 'yt-dlp' && ytRes.ok);
+    const ffmpegOk = ffRes.ok;
     const ffmpegHint = ffmpegOk
       ? ''
       : process.platform === 'win32'
         ? 'winget install Gyan.FFmpeg'
         : 'ffmpeg kurun ve PATH ekleyin';
-    return {
+
+    const data = {
       binExists,
       pathExists,
       ytDlpPath,
@@ -47,6 +84,15 @@ export function registerToolsIpc(deps: {
       ffmpegPath,
       ffmpegHint,
       ytdlpVer,
+    };
+    cachedStatus = { at: Date.now(), data };
+    return data;
+  }
+
+  ipcMain.handle('get-yt-dlp-status', async () => {
+    const st = await computeToolsStatus(false);
+    return {
+      ...st,
       config: deps.loadConfig(),
     };
   });
@@ -63,13 +109,13 @@ export function registerToolsIpc(deps: {
             })
             .on('error', rej);
         });
-      const data = await get('https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest');
+      const [data, st] = await Promise.all([
+        get('https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest'),
+        computeToolsStatus(false),
+      ]);
       const j = JSON.parse(data);
       const latest = j.tag_name || j.name;
-      let cur = '';
-      try {
-        cur = execSync(`"${deps.findYtDlp()}" --version`, { encoding: 'utf-8' }).trim();
-      } catch {}
+      const cur = st.ytdlpVer;
       return {
         latest,
         current: cur,
@@ -149,6 +195,7 @@ export function registerToolsIpc(deps: {
       if (process.platform !== 'win32') fs.chmodSync(tempPath, 0o755);
       fs.renameSync(tempPath, targetBin);
       deps.setYtDlpPath(targetBin);
+      cachedStatus = null;
       return targetBin;
     } catch (err: any) {
       try {

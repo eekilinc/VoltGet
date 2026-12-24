@@ -1,8 +1,9 @@
 import { app, dialog, ipcMain, shell } from 'electron';
-import { execSync } from 'child_process';
+import { execFile } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { promisify } from 'util';
 import { verifyFileChecksum, type ChecksumAlgorithm } from '../utils/checksum.js';
 import { extractArchiveFile, findSevenZip } from '../utils/archiveExtract.js';
 import {
@@ -15,9 +16,20 @@ import {
   unrestrictDebridLink,
   type DebridProvider,
 } from '../downloader/debrid.js';
-import { grabGallery, isGalleryDlInstalled } from '../downloader/gallery.js';
-import { findAria2c, parseMagnetUri, parseTorrentBuffer } from '../downloader/torrent.js';
+import { grabGallery } from '../downloader/gallery.js';
+import { parseMagnetUri, parseTorrentBuffer } from '../downloader/torrent.js';
 import type { RssFeedRule } from '../rss.js';
+
+const execFileAsync = promisify(execFile);
+
+async function probeBin(bin: string, args: string[], timeoutMs = 4000): Promise<string | null> {
+  try {
+    const { stdout } = await execFileAsync(bin, args, { timeout: timeoutMs, windowsHide: true });
+    return String(stdout || '');
+  } catch {
+    return null;
+  }
+}
 
 export interface ProFeaturesIpcDeps {
   getAppConfig: () => any;
@@ -188,39 +200,38 @@ export function registerProFeaturesIpc(deps: ProFeaturesIpcDeps) {
     };
   });
 
-  // 5. Tek Tık Bağlantı & Araç Teşhisi + Log görüntüleyici
+  // 5. Tek Tık Bağlantı & Araç Teşhisi + Log görüntüleyici (tamamen asenkron, UI dondurmaz)
   ipcMain.handle('run-diagnostics', async () => {
     const cfg = deps.getAppConfig();
     const ytdlpPath = deps.findYtDlp();
-    let ytdlpVersion = '';
-    let ytdlpImpersonate = false;
-    try {
-      ytdlpVersion = execSync(`"${ytdlpPath}" --version`, {
-        encoding: 'utf8',
-        timeout: 4000,
-      }).trim();
-      const targets = execSync(`"${ytdlpPath}" --list-impersonate-targets`, {
-        encoding: 'utf8',
-        timeout: 4000,
-      });
-      ytdlpImpersonate = /curl_cffi\s*$/m.test(targets) && !/unavailable/i.test(targets);
-    } catch {}
-
     const ffmpegPath = deps.getFfmpegPath();
-    let ffmpegOk = false;
-    try {
-      execSync(`"${ffmpegPath}" -version`, { stdio: 'ignore', timeout: 3000 });
-      ffmpegOk = true;
-    } catch {}
+    const aria2Name = process.platform === 'win32' ? 'aria2c.exe' : 'aria2c';
+    const localAria2 = deps
+      .getExtraBinDirs()
+      .map(d => path.join(d, aria2Name))
+      .find(p => fs.existsSync(p));
 
+    const [ytVerOut, ytTargetsOut, ffOut, aria2Out, galleryOut] = await Promise.all([
+      probeBin(ytdlpPath, ['--version'], 5000),
+      probeBin(ytdlpPath, ['--list-impersonate-targets'], 5000),
+      probeBin(ffmpegPath, ['-version'], 4000),
+      localAria2 ? Promise.resolve(localAria2) : probeBin(aria2Name, ['--version'], 3000),
+      probeBin('gallery-dl', ['--version'], 3000),
+    ]);
+
+    const ytdlpVersion = (ytVerOut || '').trim();
+    const ytdlpImpersonate = Boolean(
+      ytTargetsOut && /curl_cffi\s*$/m.test(ytTargetsOut) && !/unavailable/i.test(ytTargetsOut)
+    );
+    const ffmpegOk = ffOut !== null;
     const sevenZipPath = findSevenZip();
-    const aria2Path = findAria2c(deps.getExtraBinDirs());
-    const galleryDlOk = isGalleryDlInstalled();
+    const aria2Path = localAria2 || (aria2Out !== null ? aria2Name : '');
+    const galleryDlOk = galleryOut !== null;
     const logPath = getLogFilePath();
     let logTail = '';
     try {
       if (fs.existsSync(logPath)) {
-        const lines = fs.readFileSync(logPath, 'utf8').split(/\r?\n/);
+        const lines = (await fs.promises.readFile(logPath, 'utf8')).split(/\r?\n/);
         logTail = lines.slice(-120).join('\n');
       }
     } catch {}
@@ -234,7 +245,7 @@ export function registerProFeaturesIpc(deps: ProFeaturesIpcDeps) {
       ffmpegOk,
       ffmpegPath,
       sevenZipPath: sevenZipPath || '',
-      aria2Path: aria2Path || '',
+      aria2Path,
       galleryDlOk,
       extensionConnected: deps.getExtensionConnectedCount() > 0,
       proxyMode: cfg.proxy?.mode || 'system',
@@ -320,6 +331,12 @@ export function registerProFeaturesIpc(deps: ProFeaturesIpcDeps) {
   // 10. BitTorrent / Magnet inceleme
   ipcMain.handle('inspect-torrent', async (_e, source: string) => {
     try {
+      const aria2Name = process.platform === 'win32' ? 'aria2c.exe' : 'aria2c';
+      const hasLocalAria2 = deps
+        .getExtraBinDirs()
+        .some(d => fs.existsSync(path.join(d, aria2Name)));
+      const aria2Installed =
+        hasLocalAria2 || (await probeBin(aria2Name, ['--version'], 2500)) !== null;
       if (/^magnet:\?/i.test(source.trim())) {
         const m = parseMagnetUri(source);
         return {
@@ -329,7 +346,7 @@ export function registerProFeaturesIpc(deps: ProFeaturesIpcDeps) {
           infoHash: m.infoHash,
           trackers: m.trackers,
           files: [],
-          aria2Installed: Boolean(findAria2c(deps.getExtraBinDirs())),
+          aria2Installed,
         };
       }
       let buf: Buffer;
@@ -345,7 +362,7 @@ export function registerProFeaturesIpc(deps: ProFeaturesIpcDeps) {
         ok: true,
         kind: 'torrent',
         ...meta,
-        aria2Installed: Boolean(findAria2c(deps.getExtraBinDirs())),
+        aria2Installed,
       };
     } catch (e: any) {
       return { ok: false, error: String(e?.message || e) };
