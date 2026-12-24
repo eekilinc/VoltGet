@@ -172,22 +172,176 @@ function notifyContentScriptsSettings() {
   } catch {}
 }
 
+const VOLATILE_QS_KEYS = new Set([
+  'verify',
+  'token',
+  'sig',
+  'signature',
+  'expires',
+  'exp',
+  'hdnts',
+  'hash',
+  'auth',
+  'key',
+  't',
+  '_t',
+  'ts',
+  'time',
+  'rnd',
+  'r',
+  'cb',
+  'cache',
+  'range',
+  'sq',
+  'seq',
+  'bytestart',
+  'byteend',
+  'cpn',
+  'cver',
+  'lmt',
+  'dur',
+  'ip',
+  'expire',
+  'ei',
+  'feature',
+  'si',
+  'pp',
+  'index',
+  'start_radio',
+]);
+
+const MASTER_STREAM_RE = /master\.(txt|m3u8)|manifest\.mpd|\/q\/\d+/i;
+const SUB_VARIANT_RE =
+  /(?:tracks-[va]\d+|video_\d+|audio_\d+|_aud|_vid|sublist|chunklist|variant|media_\d+|index_\d+|720p|1080p|480p|360p|240p|4k)/i;
+
+function streamPriority(url, type) {
+  if (!url) return 0;
+  if (MASTER_STREAM_RE.test(url)) return 3;
+  if (/(playlist|index)\.m3u8/i.test(url) && !SUB_VARIANT_RE.test(url)) return 3;
+  if (SUB_VARIANT_RE.test(url) && /\.(m3u8|txt)($|\?)/i.test(url)) return 1;
+  if (type === 'm3u8' || type === 'mpd') return 2;
+  return 2;
+}
+
+function canonicalMediaKey(url, pageUrl, type) {
+  const raw = String(url || '').trim();
+  if (!raw) return '';
+  try {
+    for (const candidate of [raw, pageUrl || '']) {
+      if (!candidate) continue;
+      const u = new URL(candidate);
+      const host = u.hostname.replace(/^www\./i, '').toLowerCase();
+      if (host === 'youtube.com' || host === 'm.youtube.com') {
+        const v = u.searchParams.get('v');
+        if (v) return `yt:${v}`;
+        const m = u.pathname.match(/^\/(?:shorts|live|embed)\/([a-zA-Z0-9_-]+)/);
+        if (m) return `yt:${m[1]}`;
+      }
+      if (host === 'youtu.be') {
+        const id = u.pathname.split('/').filter(Boolean)[0];
+        if (id) return `yt:${id}`;
+      }
+      if (host === 'x.com' || host === 'twitter.com') {
+        const m = u.pathname.match(/\/status\/(\d+)/);
+        if (m) return `x:${m[1]}`;
+      }
+      if (host === 'instagram.com') {
+        const m = u.pathname.match(/^\/(?:p|reel|tv)\/([a-zA-Z0-9_-]+)/);
+        if (m) return `ig:${m[1]}`;
+      }
+      if (host === 'tiktok.com') {
+        const m = u.pathname.match(/\/video\/(\d+)/);
+        if (m) return `tt:${m[1]}`;
+      }
+    }
+  } catch {}
+
+  try {
+    const u = new URL(raw);
+    const host = u.hostname.replace(/^www\./i, '').toLowerCase();
+    const cleanPath = u.pathname.replace(/\/+$/, '');
+    const pageKey = (() => {
+      try {
+        if (!pageUrl) return '';
+        const pu = new URL(pageUrl);
+        return `${pu.hostname.replace(/^www\./i, '').toLowerCase()}${pu.pathname.replace(/\/+$/, '')}`;
+      } catch {
+        return '';
+      }
+    })();
+
+    if (host.endsWith('googlevideo.com')) {
+      return pageKey ? `gv:${pageKey}` : `gv:${host}`;
+    }
+
+    const isStream =
+      type === 'm3u8' ||
+      type === 'mpd' ||
+      /\.(m3u8|mpd)($|\?)|master\.txt|\/hls\/|\/manifests?\/|\/q\/\d+/i.test(raw);
+    if (isStream) {
+      const trimmed = cleanPath.split('/').filter(Boolean);
+      if (trimmed.length > 0 && /\.(m3u8|mpd|txt)$/i.test(trimmed[trimmed.length - 1])) {
+        trimmed.pop();
+      }
+      while (
+        trimmed.length > 1 &&
+        /^(?:tracks-[va]\d+|video_\d+|audio_\d+|hls|txt|\d{3,4}p|q|\d+)$/i.test(
+          trimmed[trimmed.length - 1]
+        )
+      ) {
+        trimmed.pop();
+      }
+      const root = `${host}/${trimmed.join('/')}`;
+      return pageKey ? `stream:${pageKey}|${root}` : `stream:${root}`;
+    }
+
+    const stable = [];
+    for (const [k, v] of u.searchParams.entries()) {
+      if (!VOLATILE_QS_KEYS.has(k.toLowerCase())) stable.push(`${k}=${v}`);
+    }
+    stable.sort();
+    return `url:${host}${cleanPath}${stable.length ? '?' + stable.join('&') : ''}`;
+  } catch {
+    return raw.split('?')[0];
+  }
+}
+
 function isChunkOrSegment(url) {
   if (!url || typeof url !== 'string') return true;
-  if (url.includes('range=') || url.includes('.ts?') || url.includes('sq=') || url.includes('seq='))
+  if (
+    url.includes('range=') ||
+    url.includes('bytestart=') ||
+    url.includes('byteend=') ||
+    url.includes('sq=') ||
+    url.includes('seq=') ||
+    url.includes('segment-') ||
+    url.includes('init=') ||
+    url.includes('frag=')
+  ) {
     return true;
-  if (url.includes('segment-') || url.includes('init=') || url.includes('frag=')) return true;
+  }
+  if (
+    /\.(ts|m4s|cmfv|cmfa|fmp4|vtt|srt)($|\?)/i.test(url) ||
+    /\/(?:seg|chunk|part|frag)[-_]?\d+/i.test(url) ||
+    /\/init\.(?:mp4|m4s)($|\?)/i.test(url) ||
+    /(?:trickplay|storyboard|preroll|vmap|vast|i-?frames?)/i.test(url)
+  ) {
+    return true;
+  }
   if (url.includes('/s/search/audio/') || url.includes('generate_204')) return true;
   return false;
 }
 
-function shouldSend(url, pageUrl) {
+function shouldSend(url, pageUrl, type) {
   if (!url || isChunkOrSegment(url)) return false;
-  const key = (pageUrl ? pageUrl.split('#')[0] : '') + '|' + url.split('?')[0];
-  const lastTime = sentUrlCache.get(key) || 0;
+  const key = canonicalMediaKey(url, pageUrl, type);
+  const prio = streamPriority(url, type);
+  const prev = sentUrlCache.get(key);
   const now = Date.now();
-  if (now - lastTime < 60000) return false;
-  sentUrlCache.set(key, now);
+  // Aynı kanonik medya 5 dakika içinde tekrar gönderilmesin (ancak alt-varyanttan master'a yükseltme her zaman geçer!)
+  if (prev && now - prev.at < 300_000 && prio <= prev.prio) return false;
+  sentUrlCache.delete(key);
+  sentUrlCache.set(key, { at: now, prio });
   if (sentUrlCache.size > 500) {
     const firstKey = sentUrlCache.keys().next().value;
     if (firstKey) sentUrlCache.delete(firstKey);
@@ -283,21 +437,31 @@ async function getTabMedia(tabId) {
 function recordTabMedia(tabId, entry) {
   if (typeof tabId !== 'number' || tabId < 0) return;
   const list = tabMediaMap.get(tabId) || [];
-  const idx = list.findIndex(x => x.url === entry.url);
+  const inKey = canonicalMediaKey(entry.url, entry.pageUrl, entry.type);
+  const idx = list.findIndex(
+    x => x.url === entry.url || canonicalMediaKey(x.url, x.pageUrl, x.type) === inKey
+  );
   if (idx === -1) {
     const next = [entry, ...list].slice(0, 25);
     tabMediaMap.set(tabId, next);
     void persistTabMedia(tabId, next);
     void updateBadgeForTab(tabId);
   } else {
-    // Her zaman en taze başlıklar (onSendHeaders Referer/Origin/Cookie/UA) ve en yeni zaman damgasıyla güncelle
+    const prev = list[idx];
+    const prevPrio = streamPriority(prev.url, prev.type);
+    const inPrio = streamPriority(entry.url, entry.type);
+    const keepPrevUrl = prevPrio > inPrio;
+    // Her zaman en taze başlıklar (onSendHeaders Referer/Origin/Cookie/UA) ile güncelle; master'ı alt-varyantla ezme
     const merged = {
-      ...list[idx],
-      ...entry,
-      referer: entry.referer || list[idx].referer,
-      origin: entry.origin || list[idx].origin,
-      cookie: entry.cookie || list[idx].cookie,
-      userAgent: entry.userAgent || list[idx].userAgent,
+      ...prev,
+      ...(keepPrevUrl ? {} : entry),
+      url: keepPrevUrl ? prev.url : entry.url,
+      rawUrl: keepPrevUrl ? prev.rawUrl : entry.rawUrl,
+      referer: entry.referer || prev.referer,
+      origin: entry.origin || prev.origin,
+      cookie: entry.cookie || prev.cookie,
+      userAgent: entry.userAgent || prev.userAgent,
+      time: entry.time || prev.time,
     };
     const next = [merged, ...list.filter((_, i) => i !== idx)].slice(0, 25);
     tabMediaMap.set(tabId, next);
@@ -543,7 +707,8 @@ async function sendToVoltGet(data, opts = {}) {
   if (!userInitiated) {
     if (!settingsCache.captureEnabled) return { ok: false, reason: 'paused' };
     if (isDomainExcluded(data.pageUrl || data.url)) return { ok: false, reason: 'excluded' };
-    if (!opts.force && !shouldSend(data.url, data.pageUrl)) return { ok: false, reason: 'deduped' };
+    if (!opts.force && !shouldSend(data.url, data.pageUrl, data.type))
+      return { ok: false, reason: 'deduped' };
   }
 
   let cookieHeader = typeof data.cookie === 'string' && data.cookie ? data.cookie : '';
@@ -709,13 +874,33 @@ async function sendToVoltGet(data, opts = {}) {
 
   try {
     const { items = [] } = await chrome.storage.local.get('items');
-    const existingIdx = items.findIndex(x => x.url === data.url);
-    if (existingIdx !== -1) items.splice(existingIdx, 1);
-    items.unshift({
+    const inKey = canonicalMediaKey(payload.url, payload.pageUrl, payload.type);
+    const inPrio = streamPriority(payload.url, payload.type);
+    const existingIdx = items.findIndex(
+      x =>
+        x.url === payload.url || canonicalMediaKey(x.url, x.pageUrl || x.tabUrl, x.type) === inKey
+    );
+    let itemToStore = {
       ...payload,
       time: new Date().toLocaleTimeString(),
       tabUrl: data.pageUrl,
-    });
+    };
+    if (existingIdx !== -1) {
+      const prev = items[existingIdx];
+      const prevPrio = streamPriority(prev.url, prev.type);
+      if (prevPrio > inPrio) {
+        itemToStore = {
+          ...prev,
+          referer: payload.referer || prev.referer,
+          origin: payload.origin || prev.origin,
+          cookie: payload.cookie || prev.cookie,
+          userAgent: payload.userAgent || prev.userAgent,
+          time: new Date().toLocaleTimeString(),
+        };
+      }
+      items.splice(existingIdx, 1);
+    }
+    items.unshift(itemToStore);
     await chrome.storage.local.set({ items: items.slice(0, 80) });
   } catch {}
 

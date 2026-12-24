@@ -3,6 +3,7 @@ import { useAppSettings } from '../context/AppSettingsContext';
 import { useToast } from '../context/ToastContext';
 import { useEventCallback } from '../hooks/useEventCallback';
 import { isGenericFileUrl } from '../utils/fileTypes';
+import { canonicalMediaKey, mergeSniffItem } from '../utils/sniffDedup';
 import ExtensionInstallModal from './ExtensionInstallModal';
 import { Puzzle, Radio } from './icons';
 
@@ -18,6 +19,7 @@ type Sniff = {
   time: string;
   filename?: string;
   sniffId?: string;
+  hits?: number;
 };
 type Analyzed = { title: string; thumbnail: string; formats: any[]; extractor: string } | null;
 
@@ -134,11 +136,13 @@ export default function SniffPanel({
 
   useEffect(() => {
     const handler = (d: any) => {
-      // Arka-plan yakalamalarda (dialog açmayanlar) debounced bildirim
+      if (!d?.url) return;
+      const canonKey = canonicalMediaKey(d.url, d.pageUrl, d.type);
+      // Arka-plan yakalamalarda (dialog açmayanlar) kanonik anahtarla debounced bildirim
       try {
         const cfg = sniffNotifyRef.current;
         const opensDialog = !!(d?.userInitiated || d?.isGenericDownload);
-        if (cfg.enabled && !opensDialog && d?.url && !seenSniffUrlsRef.current.has(d.url)) {
+        if (cfg.enabled && !opensDialog && canonKey && !seenSniffUrlsRef.current.has(canonKey)) {
           const now = Date.now();
           if (now - lastSniffToastRef.current >= cfg.debounceMs) {
             lastSniffToastRef.current = now;
@@ -148,31 +152,28 @@ export default function SniffPanel({
             );
           }
         }
-        if (d?.url) {
-          seenSniffUrlsRef.current.add(d.url);
+        if (canonKey) {
+          seenSniffUrlsRef.current.add(canonKey);
           if (seenSniffUrlsRef.current.size > 500) seenSniffUrlsRef.current.clear();
         }
       } catch {}
       setItems(s => {
         if (s.some(x => x.pageUrl === d.pageUrl && isDirectChunk(d.url) && isDirectChunk(x.url)))
           return s;
-        if (s.some(x => x.url === d.url)) return s;
-        return [
-          {
-            url: d.url,
-            rawUrl: d.rawUrl,
-            type: d.type || 'media',
-            pageUrl: d.pageUrl || '',
-            referer: d.referer,
-            origin: d.origin,
-            cookie: d.cookie,
-            userAgent: d.userAgent,
-            time: d.time || new Date().toLocaleTimeString(),
-            filename: d.filename,
-            sniffId: d.sniffId,
-          },
-          ...s,
-        ].slice(0, 80);
+        const incoming: Sniff = {
+          url: d.url,
+          rawUrl: d.rawUrl,
+          type: d.type || 'media',
+          pageUrl: d.pageUrl || '',
+          referer: d.referer,
+          origin: d.origin,
+          cookie: d.cookie,
+          userAgent: d.userAgent,
+          time: d.time || new Date().toLocaleTimeString(),
+          filename: d.filename,
+          sniffId: d.sniffId,
+        };
+        return mergeSniffItem(s, incoming, 80).items;
       });
     };
     const openHandler = async (d: any) => {
@@ -320,7 +321,10 @@ export default function SniffPanel({
         </div>
         <div style={{ marginTop: 12, display: 'flex', gap: 8 }}>
           <button
-            onClick={() => setItems([])}
+            onClick={() => {
+              setItems([]);
+              seenSniffUrlsRef.current.clear();
+            }}
             style={{
               background: 'var(--panel-2)',
               color: 'var(--text)',

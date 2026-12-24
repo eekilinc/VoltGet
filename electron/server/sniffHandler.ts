@@ -7,6 +7,7 @@ import {
   isStreamUrl,
   isPlayerOrEmbedUrl,
 } from '../utils/playlist.js';
+import { canonicalMediaKey, streamPriority } from '../utils/sniffDedup.js';
 import {
   isGenericDownload as isGenericSniffDownload,
   buildInitialDialogData,
@@ -30,6 +31,9 @@ export interface SniffHandlerDeps {
 }
 
 export function createSniffHandler(deps: SniffHandlerDeps) {
+  // Arka plan yakalamalarında aynı akışın/varyantın tekrar tekrar UI'a yayınlanmasını engeller
+  const recentBroadcast = new Map<string, { url: string; prio: number; at: number }>();
+
   async function handleIncomingSniff(data: any): Promise<void> {
     if (data && data.url) {
       if (!data.rawUrl) data.rawUrl = data.url;
@@ -73,18 +77,44 @@ export function createSniffHandler(deps: SniffHandlerDeps) {
       }
     }
 
-    // 2. Ana pencere ve açık olan WebSocket istemcilerine yayın yap
-    const curWss = deps.getWss();
-    if (curWss) {
-      curWss.clients.forEach((client: WebSocket) => {
-        if (client.readyState === WebSocket.OPEN) {
-          client.send(JSON.stringify({ type: 'sniffed-url', data: sniffData }));
+    // 2. Arka plan yakalamalarında kanonik tekilleştirme: aynı akışın alt-varyantı veya 2 dk içindeki tekrarı UI'ı kirletmesin
+    const isManual = !!(data.userInitiated || data.isGenericDownload);
+    let shouldBroadcast = true;
+    if (!isManual && sniffData.url) {
+      const key = canonicalMediaKey(sniffData.url, sniffData.pageUrl, sniffData.type);
+      const prio = streamPriority(sniffData.url, sniffData.type);
+      const prev = recentBroadcast.get(key);
+      const now = Date.now();
+      if (prev && now - prev.at < 180_000) {
+        if (prio < prev.prio) {
+          shouldBroadcast = false;
+        } else if (prio === prev.prio && prev.url === sniffData.url) {
+          shouldBroadcast = false;
         }
-      });
+      }
+      if (shouldBroadcast) {
+        recentBroadcast.delete(key);
+        recentBroadcast.set(key, { url: sniffData.url, prio, at: now });
+        if (recentBroadcast.size > 300) {
+          const oldest = recentBroadcast.keys().next().value;
+          if (oldest) recentBroadcast.delete(oldest);
+        }
+      }
     }
-    const mainWindow = deps.getMainWindow();
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('sniffed-url', sniffData);
+
+    if (shouldBroadcast) {
+      const curWss = deps.getWss();
+      if (curWss) {
+        curWss.clients.forEach((client: WebSocket) => {
+          if (client.readyState === WebSocket.OPEN) {
+            client.send(JSON.stringify({ type: 'sniffed-url', data: sniffData }));
+          }
+        });
+      }
+      const mainWindow = deps.getMainWindow();
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('sniffed-url', sniffData);
+      }
     }
 
     // 3. IDM Davranışı: Kullanıcı video butonuna bastıysa veya tarayıcıda indirme başladıysa dialog aç
