@@ -321,8 +321,8 @@ function isChunkOrSegment(url) {
     return true;
   }
   if (
-    /\.(ts|m4s|cmfv|cmfa|fmp4|vtt|srt)($|\?)/i.test(url) ||
-    /\/(?:seg|chunk|part|frag)[-_]?\d+/i.test(url) ||
+    /\.(ts|m4s|cmfv|cmfa|fmp4|vtt|srt|woff2?)($|\?)/i.test(url) ||
+    /\/(?:seg|chunk|part|frag|media)[-_]?\d+/i.test(url) ||
     /\/init\.(?:mp4|m4s)($|\?)/i.test(url) ||
     /(?:trickplay|storyboard|preroll|vmap|vast|i-?frames?)/i.test(url)
   ) {

@@ -43,6 +43,8 @@ type Info = {
   uploader: string;
   extractor: string;
   isLive?: boolean;
+  debridUrl?: string;
+  debridProvider?: string;
   subtitles?: Array<{ lang: string; name: string; auto?: boolean }>;
   audioLanguages?: Array<{ lang: string; label: string; formatId: string }>;
   formats: Format[];
@@ -211,8 +213,11 @@ export default function NewDownloadModal({
         .map(s => s.trim())
         .filter(s => s.startsWith('http://') || s.startsWith('https://'));
 
+      const resolvedDownloadUrl = info?.debridUrl || url.trim();
       await onStartDownload({
-        url: url.trim(),
+        url: resolvedDownloadUrl,
+        isHttp: info?.debridUrl ? true : undefined,
+        filename: info?.debridUrl ? info.title : undefined,
         mirrors: mirrors.length ? mirrors : undefined,
         expectedHash: expectedHash.trim() ? expectedHash.trim() : undefined,
         hashAlgorithm: expectedHash.trim() ? hashAlgorithm : undefined,
@@ -232,7 +237,7 @@ export default function NewDownloadModal({
         container: !asAudio ? container : undefined,
         embedThumbnail: embedThumbnail || undefined,
         isLive: info?.isLive || undefined,
-        useDebrid: useDebrid || undefined,
+        useDebrid: info?.debridUrl ? false : useDebrid || undefined,
       });
       toast.success(t('statusDownloading') || 'İndirme kuyruğa eklendi');
       onClose();

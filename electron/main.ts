@@ -24,7 +24,7 @@ import {
   defaultConfig as zodDefaultConfig,
 } from './config/schema.js';
 import { createConflictManager } from './conflicts.js';
-import { unrestrictDebridLink } from './downloader/debrid.js';
+import { isKnownFileHosterUrl, unrestrictDebridLink } from './downloader/debrid.js';
 import {
   HttpDownloadController,
   runMultiPartHttpDownload as runMultiPartHttpDownloadMod,
@@ -846,10 +846,67 @@ async function analyzeUrl(url: string): Promise<any> {
 
   const hls = tryHlsEarlyReturn(normUrl);
   if (hls) return hls;
+
+  // Debrid (AllDebrid / Real-Debrid / Premiumize / TorBox): Turbobit, Rapidgator, 1fichier vb. hoster linklerini analiz aşamasında hemen çöz!
+  const isYouTube = /youtube\.com|youtu\.be/i.test(normUrl);
+  const isSocial =
+    /tiktok\.com|instagram\.com|twitter\.com|x\.com|facebook\.com|reddit\.com|vimeo\.com|twitch\.tv/i.test(
+      normUrl
+    );
+  if (
+    !isYouTube &&
+    !isSocial &&
+    appConfig.debrid?.enabled &&
+    appConfig.debrid?.apiKey &&
+    isKnownFileHosterUrl(normUrl)
+  ) {
+    const provider = appConfig.debrid.provider || 'realdebrid';
+    const unlocked = await unrestrictDebridLink({
+      provider,
+      apiKey: appConfig.debrid.apiKey,
+      url: normUrl,
+    });
+    if (unlocked.ok && unlocked.url) {
+      log.info('[VoltGet] analyzeUrl unlocked via Debrid', {
+        provider,
+        host: unlocked.host,
+        filename: unlocked.filename,
+      });
+      const fname = unlocked.filename || normUrl.split('/').pop()?.split('?')[0] || 'Dosya';
+      const ext = fname.includes('.') ? fname.split('.').pop() || 'bin' : 'bin';
+      return {
+        title: fname,
+        thumbnail: '',
+        duration: 0,
+        uploader: `${provider.toUpperCase()} (${unlocked.host || 'Debrid'})`,
+        extractor: provider,
+        debridUrl: unlocked.url,
+        debridProvider: provider,
+        formats: [
+          {
+            id: 'debrid-direct',
+            ext,
+            resolution: `⚡ ${provider.toUpperCase()} Doğrudan İndirme`,
+            height: 0,
+            filesize: unlocked.fileSize || 0,
+            tbr: 0,
+            note: 'Çok parçalı yüksek hız',
+            isAudioOnly: false,
+          },
+        ],
+      };
+    }
+    log.warn('[VoltGet] analyzeUrl Debrid unlock failed for file hoster', {
+      provider,
+      url: redactSecrets(normUrl),
+      error: unlocked.error,
+    });
+    throw new Error(`${provider.toUpperCase()} çözülemedi: ${unlocked.error || 'Bilinmeyen hata'}`);
+  }
+
   const direct = tryDirectFileEarlyReturn(normUrl);
   if (direct) return direct;
 
-  const isYouTube = /youtube\.com|youtu\.be/i.test(normUrl);
   const ytdlp = findYtDlp();
   const runAnalyzeOnce = (impersonate: boolean): Promise<any> => {
     const args = [
@@ -904,14 +961,53 @@ async function analyzeUrl(url: string): Promise<any> {
   try {
     return await runAnalyzeOnce(false);
   } catch (firstErr: any) {
+    let finalErr: unknown = firstErr;
     const errText = String(firstErr || '');
     if (
       !isYouTube &&
       /impersonat|cloudflare|HTTP Error 403|403:\s*Forbidden|bot check/i.test(errText)
     ) {
-      return await runAnalyzeOnce(true);
+      try {
+        return await runAnalyzeOnce(true);
+      } catch (impErr) {
+        finalErr = impErr;
+      }
     }
-    throw firstErr;
+    // Bilinmeyen dosya barındırıcı (AllDebrid'in 80+ hostundan biri) yt-dlp'de başarısız olduysa Debrid ile çözmeyi dene!
+    if (!isYouTube && !isSocial && appConfig.debrid?.enabled && appConfig.debrid?.apiKey) {
+      const provider = appConfig.debrid.provider || 'realdebrid';
+      const unlocked = await unrestrictDebridLink({
+        provider,
+        apiKey: appConfig.debrid.apiKey,
+        url: normUrl,
+      }).catch(() => null);
+      if (unlocked?.ok && unlocked.url) {
+        const fname = unlocked.filename || normUrl.split('/').pop()?.split('?')[0] || 'Dosya';
+        const ext = fname.includes('.') ? fname.split('.').pop() || 'bin' : 'bin';
+        return {
+          title: fname,
+          thumbnail: '',
+          duration: 0,
+          uploader: `${provider.toUpperCase()} (${unlocked.host || 'Debrid'})`,
+          extractor: provider,
+          debridUrl: unlocked.url,
+          debridProvider: provider,
+          formats: [
+            {
+              id: 'debrid-direct',
+              ext,
+              resolution: `⚡ ${provider.toUpperCase()} Doğrudan İndirme`,
+              height: 0,
+              filesize: unlocked.fileSize || 0,
+              tbr: 0,
+              note: 'Çok parçalı yüksek hız',
+              isAudioOnly: false,
+            },
+          ],
+        };
+      }
+    }
+    throw finalErr;
   }
 }
 
@@ -1067,20 +1163,28 @@ async function doStartDownload(id: string, opts: any) {
     opts?.url &&
     /^https?:\/\//i.test(opts.url) &&
     !/youtube\.com|youtu\.be|tiktok\.com|instagram\.com/i.test(opts.url) &&
-    (opts.useDebrid || appConfig.debrid?.enabled) &&
+    (opts.useDebrid || (appConfig.debrid?.enabled && isKnownFileHosterUrl(opts.url))) &&
     appConfig.debrid?.apiKey
   ) {
+    const provider = appConfig.debrid.provider || 'realdebrid';
     try {
       const unlocked = await unrestrictDebridLink({
-        provider: appConfig.debrid.provider || 'realdebrid',
+        provider,
         apiKey: appConfig.debrid.apiKey,
         url: opts.url,
       });
       if (unlocked.ok && unlocked.url) {
         log.info('[VoltGet] Debrid unrestricted link', {
-          provider: appConfig.debrid.provider,
+          provider,
           host: unlocked.host,
+          filename: unlocked.filename,
         });
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('download-log', {
+            id,
+            text: `⚡ ${provider.toUpperCase()} ile çözüldü: ${unlocked.filename || unlocked.host || 'Doğrudan bağlantı'}`,
+          });
+        }
         opts = {
           ...opts,
           url: unlocked.url,
@@ -1088,8 +1192,37 @@ async function doStartDownload(id: string, opts: any) {
           title: opts.title || unlocked.filename,
           isHttp: true,
         };
+      } else {
+        log.warn('[VoltGet] Debrid unlock failed', {
+          provider,
+          url: redactSecrets(opts.url),
+          error: unlocked.error,
+        });
+        // Bilinen bir dosya barındırıcı (Turbobit/Rapidgator/1fichier vb.) ise yt-dlp'ye düşmek yerine gerçek Debrid hatasını göster!
+        if (isKnownFileHosterUrl(opts.url) || opts.useDebrid) {
+          const errMsg = `${provider.toUpperCase()} linki çözemedi: ${unlocked.error || 'Bilinmeyen hata'}`;
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('download-started', {
+              id,
+              opts: { ...opts, title: opts.title || opts.url },
+              outDir: opts.outDir || getDefaultDownloadDir(),
+            });
+            mainWindow.webContents.send('download-error', { id, error: errMsg });
+            mainWindow.webContents.send('download-done', {
+              id,
+              code: 1,
+              outDir: opts.outDir || getDefaultDownloadDir(),
+              size: 0,
+            });
+          }
+          showAppNotification('Debrid Hatası', errMsg, { jobId: id });
+          processPending();
+          return;
+        }
       }
-    } catch {}
+    } catch (e: any) {
+      log.warn('[VoltGet] Debrid exception', { provider, error: String(e?.message || e) });
+    }
   }
 
   return orchestrator.doStartDownload(id, opts);

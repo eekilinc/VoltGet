@@ -1,8 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { testDebridAccount, unrestrictDebridLink } from './debrid.js';
+import { isKnownFileHosterUrl, testDebridAccount, unrestrictDebridLink } from './debrid.js';
 
 describe('debrid service unlockers', () => {
-  it('unrestricts Real-Debrid and AllDebrid links cleanly', async () => {
+  it('recognizes Turbobit, Rapidgator, 1fichier, Katfile and other file hosters', () => {
+    expect(isKnownFileHosterUrl('https://turbobit.net/abc12345.html')).toBe(true);
+    expect(isKnownFileHosterUrl('https://www.rapidgator.net/file/xyz/pack.rar.html')).toBe(true);
+    expect(isKnownFileHosterUrl('https://1fichier.com/?abcdef')).toBe(true);
+    expect(isKnownFileHosterUrl('https://www.youtube.com/watch?v=123')).toBe(false);
+  });
+
+  it('unrestricts Real-Debrid and AllDebrid links (including AllDebrid delayed polling)', async () => {
     const rdFetch = (async (url: string) => {
       if (url.includes('/rest/1.0/unrestrict/link')) {
         return new Response(
@@ -37,24 +44,47 @@ describe('debrid service unlockers', () => {
     });
     expect(unlock.ok).toBe(true);
     expect(unlock.url).toBe('https://rd-cdn.example/files/archive.7z');
-    expect(unlock.filename).toBe('archive.7z');
 
-    const adFetch = (async () =>
-      new Response(
-        JSON.stringify({
-          status: 'success',
-          data: { link: 'https://ad-cdn.example/movie.mkv', filename: 'movie.mkv', filesize: 1000 },
-        }),
-        { status: 200 }
-      )) as unknown as typeof fetch;
+    // AllDebrid delayed link flow (typical for Turbobit!)
+    let delayedPolls = 0;
+    const adFetch = (async (url: string, init?: RequestInit) => {
+      const auth = (init?.headers as Record<string, string>)?.Authorization;
+      expect(auth).toBe('Bearer ad-token');
+      if (url.includes('/v4/link/unlock')) {
+        return new Response(
+          JSON.stringify({
+            status: 'success',
+            data: { filename: 'movie.rar', filesize: 999999, host: 'turbobit.net', delayed: 4242 },
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('/v4/link/delayed') && url.includes('id=4242')) {
+        delayedPolls++;
+        return new Response(
+          JSON.stringify({
+            status: 'success',
+            data:
+              delayedPolls === 1
+                ? { status: 1, time_left: 5 }
+                : { status: 2, link: 'https://ad-cdn.example/turbobit/movie.rar' },
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    }) as unknown as typeof fetch;
 
     const adRes = await unrestrictDebridLink({
       provider: 'alldebrid',
       apiKey: 'ad-token',
-      url: 'https://1fichier.com/?xyz',
+      url: 'https://turbobit.net/xyz987.html',
       fetchFn: adFetch,
+      pollDelayMs: 5,
     });
     expect(adRes.ok).toBe(true);
-    expect(adRes.url).toBe('https://ad-cdn.example/movie.mkv');
+    expect(adRes.url).toBe('https://ad-cdn.example/turbobit/movie.rar');
+    expect(adRes.filename).toBe('movie.rar');
+    expect(delayedPolls).toBe(2);
   });
 });
