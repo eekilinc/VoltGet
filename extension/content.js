@@ -18,11 +18,13 @@
   let overlayEnabled = true;
   let siteDismissed = false;
   let hideInFullscreen = false;
-  // Konumlar: top-right | top-left | bottom-right | bottom-left | outside-top-right | outside-top-left
-  let preferredCorner = 'top-right';
+  // Konumlar: outside-top-right (varsayılan, videonun dışında!) | outside-top-left | outside-bottom-right | top-center | top-right | top-left | bottom-right | bottom-left
+  let preferredCorner = 'outside-top-right';
   let lastReportedMediaUrl = '';
+  let activeVisibleEntry = null; // Aynı anda sayfada YALNIZCA 1 VoltGet çubuğu görünür!
+  const dismissedMedia = new WeakSet();
   const reportedMedia = new Set();
-  const activeVideoOverlays = new Map(); // mediaEl -> { host, updatePosition, destroy }
+  const activeVideoOverlays = new Map(); // mediaEl -> { host, updatePosition, hideImmediately, destroy }
   const lookupCache = new Map(); // url -> { state, data, reason?, at }
 
   function cleanDomain(u) {
@@ -78,6 +80,7 @@
   }
 
   function destroyAllOverlays() {
+    activeVisibleEntry = null;
     for (const entry of activeVideoOverlays.values()) {
       entry.destroy();
     }
@@ -454,8 +457,83 @@
   function isShortMutedLoopClip(el) {
     if (el.tagName !== 'VIDEO') return false;
     if (el.controls) return false;
+    // Arka plan / hero / önizleme döngü videolarını (sessiz + loop + kontrolsüz) kesinlikle atla
+    if (el.muted && el.loop) return true;
     const isShort = Number.isFinite(el.duration) && el.duration > 0 && el.duration <= 15;
-    return !!(el.muted && el.loop && isShort);
+    return !!(el.muted && isShort);
+  }
+
+  function isInMiniplayerOrDecorative(el) {
+    try {
+      if (el.getAttribute('aria-hidden') === 'true') return true;
+      if (el.closest?.('ytd-miniplayer, .ytp-player-minimized, [aria-hidden="true"]')) return true;
+      const cs = getComputedStyle(el);
+      if (
+        cs.display === 'none' ||
+        cs.visibility === 'hidden' ||
+        parseFloat(cs.opacity || '1') < 0.1
+      )
+        return true;
+      // Arka plan kapak videoları (pointer-events: none ve kontrolsüz)
+      if (cs.pointerEvents === 'none' && !el.controls && el.muted) return true;
+    } catch {}
+    return false;
+  }
+
+  function isInteractiveControlElement(node) {
+    if (!node || node.nodeType !== 1) return false;
+    const tag = node.tagName;
+    if (tag === 'BUTTON' || tag === 'A' || tag === 'INPUT' || tag === 'SELECT') return true;
+    const role = (node.getAttribute('role') || '').toLowerCase();
+    if (role === 'button' || role === 'link' || role === 'menuitem') return true;
+    const hint = `${node.getAttribute('aria-label') || ''} ${node.getAttribute('title') || ''} ${typeof node.className === 'string' ? node.className : ''} ${node.id || ''}`;
+    if (/(?:close|kapat|dismiss|cancel|skip|fullscreen|mute|settings|exit|back)/i.test(hint)) {
+      return true;
+    }
+    return false;
+  }
+
+  function hasControlUnderRect(left, top, width, height, mediaEl, host) {
+    try {
+      const sampleXs = [left + 8, left + width * 0.5, left + width - 8];
+      const cy = top + height * 0.5;
+      if (cy < 0 || cy > window.innerHeight) return false;
+      for (const cx of sampleXs) {
+        if (cx < 0 || cx > window.innerWidth) continue;
+        const stack = document.elementsFromPoint(cx, cy);
+        for (let i = 0; i < Math.min(stack.length, 5); i++) {
+          const el = stack[i];
+          if (!el || el === host || host.contains(el) || el === mediaEl) continue;
+          if (el === document.body || el === document.documentElement) break;
+          if (isInteractiveControlElement(el)) return true;
+        }
+      }
+    } catch {}
+    return false;
+  }
+
+  function isMediaVisibleOnScreen(mediaEl, playerContainer, host, vRect) {
+    try {
+      const cx = Math.min(window.innerWidth - 2, Math.max(2, vRect.left + vRect.width / 2));
+      const cy = Math.min(window.innerHeight - 2, Math.max(2, vRect.top + vRect.height / 2));
+      const stack = document.elementsFromPoint(cx, cy);
+      if (!stack || stack.length === 0) return true;
+      for (let i = 0; i < Math.min(stack.length, 8); i++) {
+        const el = stack[i];
+        if (
+          el === mediaEl ||
+          el === host ||
+          host.contains(el) ||
+          (playerContainer && (el === playerContainer || playerContainer.contains(el)))
+        ) {
+          return true;
+        }
+      }
+      // Merkez başka bir modal/çekmece/header ile tamamen örtülmüş!
+      return false;
+    } catch {
+      return true;
+    }
   }
 
   function isDrmProtected(el) {
@@ -526,11 +604,13 @@
       font: 600 12px/1 var(--font);
       white-space: nowrap;
       opacity: 0;
+      visibility: hidden;
+      pointer-events: none;
       transform: translateY(-3px);
       transition: opacity 0.16s ease-out, transform 0.16s ease-out, box-shadow 0.16s ease;
     }
-    .vg-pill.shown { opacity: 1; transform: none; }
-    .vg-pill.shown.faint { opacity: 0.34; transition-duration: 0.38s; }
+    .vg-pill.shown { opacity: 1; visibility: visible; pointer-events: auto; transform: none; }
+    .vg-pill.shown.faint { opacity: 0.34; transition-duration: 0.35s; }
     .vg-pill.shown.faint:hover, .vg-pill.shown.faint:focus-within { opacity: 1; transition-duration: 0.1s; }
     .vg-pill.dragging {
       cursor: grabbing;
@@ -833,22 +913,23 @@
   const ICON_EYE_OFF = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" y1="2" x2="22" y2="22"/></svg>`;
 
   function createMediaOverlay(mediaEl) {
-    if (!overlayEnabled || activeVideoOverlays.has(mediaEl)) return;
+    if (!overlayEnabled || activeVideoOverlays.has(mediaEl) || dismissedMedia.has(mediaEl)) return;
     const isAudioTag = mediaEl.tagName === 'AUDIO';
     if (isAudioTag && !mediaEl.controls) return;
-    if (!isAudioTag && isShortMutedLoopClip(mediaEl)) return;
+    if (!isAudioTag && (isShortMutedLoopClip(mediaEl) || isInMiniplayerOrDecorative(mediaEl)))
+      return;
 
     const isYouTube = /youtube\.com|youtu\.be/i.test(location.hostname);
     if (
       !isYouTube &&
       !isAudioTag &&
-      mediaEl.closest?.('.ad-banner, .advertisement, [id*="google_ads"]')
+      mediaEl.closest?.('.ad-banner, .advertisement, [id*="google_ads"], [class*="ad-container"]')
     ) {
       return;
     }
 
     const rect = mediaEl.getBoundingClientRect();
-    if (!isYouTube && !isAudioTag && (rect.width < 200 || rect.height < 120)) return;
+    if (!isYouTube && !isAudioTag && (rect.width < 220 || rect.height < 130)) return;
     if (isAudioTag && (rect.width < 120 || rect.height < 24)) return;
 
     const onEncrypted = () => {
@@ -859,7 +940,8 @@
 
     const host = document.createElement('div');
     host.className = 'voltget-video-host';
-    host.style.cssText = 'position:absolute;z-index:2147483640;pointer-events:auto;';
+    // KRİTİK: Başlangıçta gizli ve pointer-events: none — alttaki kapatma (✕) butonlarını ASLA bloke etmez!
+    host.style.cssText = 'position:fixed;z-index:2147483640;pointer-events:none;display:none;';
 
     const shadow = host.attachShadow({ mode: 'closed' });
     const dark = detectDarkScheme();
@@ -1421,8 +1503,9 @@
 
     xBtn.addEventListener('click', e => {
       e.stopPropagation();
-      siteDismissed = true;
-      destroyAllOverlays();
+      dismissedMedia.add(mediaEl);
+      destroy();
+      activeVideoOverlays.delete(mediaEl);
     });
 
     clipBtn.addEventListener('click', e => {
@@ -1446,7 +1529,7 @@
 
     resetPosBtn.addEventListener('click', e => {
       e.stopPropagation();
-      saveOverlayPrefs({ corner: 'top-right' });
+      saveOverlayPrefs({ corner: 'outside-top-right' });
       closeMenu();
     });
 
@@ -1481,7 +1564,7 @@
       tipEl.classList.remove('on');
     });
 
-    // Sürükle & Köşeye / Üst Dış Kenara Yapıştır (MDM GAP = 6px)
+    // Sürükle & Köşeye / Video Dış Üst-Alt Kenara / Üst Ortaya Yapıştır (MDM GAP = 6px)
     let dragging = false;
     gripEl.addEventListener('pointerdown', e => {
       e.stopPropagation();
@@ -1497,10 +1580,16 @@
         const vRect = mediaEl.getBoundingClientRect();
         const midX = vRect.left + vRect.width / 2;
         const midY = vRect.top + vRect.height / 2;
+        const thirdL = vRect.left + vRect.width * 0.33;
+        const thirdR = vRect.left + vRect.width * 0.67;
         const horiz = ev.clientX < midX ? 'left' : 'right';
         let nextCorner;
-        if (ev.clientY < vRect.top + 4 && vRect.top > 42) {
+        if (ev.clientY < vRect.top + 6 && vRect.top > 40) {
           nextCorner = `outside-top-${horiz}`;
+        } else if (ev.clientY > vRect.bottom - 6 && window.innerHeight - vRect.bottom > 40) {
+          nextCorner = `outside-bottom-${horiz}`;
+        } else if (ev.clientY < midY && ev.clientX >= thirdL && ev.clientX <= thirdR) {
+          nextCorner = 'top-center';
         } else {
           const vert = ev.clientY < midY ? 'top' : 'bottom';
           nextCorner = `${vert}-${horiz}`;
@@ -1534,96 +1623,229 @@
     document.addEventListener('click', onDocClick);
     document.addEventListener('keydown', onDocKey);
 
-    function updatePosition() {
-      if (!mediaEl.isConnected) {
-        destroy();
-        activeVideoOverlays.delete(mediaEl);
-        return;
-      }
-      const vRect = mediaEl.getBoundingClientRect();
-      if (
-        vRect.width < 120 ||
-        vRect.height < (isAudioTag ? 20 : 90) ||
-        vRect.bottom < 0 ||
-        vRect.top > window.innerHeight
-      ) {
-        host.style.display = 'none';
-        return;
-      }
-      const fsEl = document.fullscreenElement;
-      const inFs = Boolean(fsEl && (fsEl === mediaEl || fsEl.contains(mediaEl)));
-      if (inFs && hideInFullscreen) {
-        host.style.display = 'none';
-        return;
-      }
-      host.style.display = 'block';
-      pillEl.classList.toggle('compact', vRect.width < 340);
-
-      // Sayfa temasını canlı güncelle (YouTube Dark/Light geçişleri için)
-      rootEl.classList.toggle('dark', detectDarkScheme());
-
-      const pillW = pillEl.offsetWidth || 156;
-      const pillH = pillEl.offsetHeight || 32;
-
-      if (inFs) {
-        if (host.parentElement !== fsEl) fsEl.appendChild(host);
-        host.style.position = 'fixed';
-        host.style.top = preferredCorner.includes('bottom') ? 'auto' : '16px';
-        host.style.bottom = preferredCorner.includes('bottom') ? '68px' : 'auto';
-        host.style.left = preferredCorner.endsWith('left') ? '20px' : 'auto';
-        host.style.right = preferredCorner.endsWith('right') ? '24px' : 'auto';
-      } else {
-        if (host.parentElement !== document.body) document.body.appendChild(host);
-        host.style.position = 'absolute';
-        host.style.right = 'auto';
-        host.style.bottom = 'auto';
-        let top;
-        if (preferredCorner.startsWith('outside-top') && vRect.top > pillH + 10) {
-          top = window.scrollY + vRect.top - pillH - 6;
-        } else if (preferredCorner.startsWith('bottom')) {
-          top = window.scrollY + vRect.bottom - pillH - 12;
-        } else {
-          top = window.scrollY + vRect.top + 10;
-        }
-        let left = preferredCorner.endsWith('left')
-          ? window.scrollX + vRect.left + 10
-          : window.scrollX + vRect.right - pillW - 10;
-        if (left < window.scrollX + vRect.left + 6) left = window.scrollX + vRect.left + 6;
-        host.style.top = Math.max(0, top) + 'px';
-        host.style.left = Math.max(0, left) + 'px';
-      }
-    }
-
-    function showOverlay() {
-      updatePosition();
-      pillEl.classList.add('shown');
-      pillEl.classList.remove('faint');
-      clearTimeout(fadeTimer);
-      syncStreamFromBackground();
-      if (!isAudioTag && VIDEO_PORTAL_RE.test(location.hostname)) {
-        ensureLookup();
-      }
-    }
-
-    function scheduleFade() {
-      if (isMenuOpen || dragging) return;
-      clearTimeout(fadeTimer);
-      fadeTimer = setTimeout(() => {
-        if (!isMenuOpen && !dragging) {
-          // Oynatılırken yarı saydam (faint) bekler, video üstünü kapatmaz; hover olunca anında canlanır
-          if (!mediaEl.paused) {
-            pillEl.classList.add('faint');
-          } else {
-            pillEl.classList.remove('shown', 'faint');
-          }
-        }
-      }, 2600);
-    }
+    let hideTimer = null;
+    let isShown = false;
 
     const playerContainer =
       mediaEl.closest(
         '#movie_player, .html5-video-player, .video-player, .player-container, .player, .jwplayer, .video-js, [data-player]'
       ) || mediaEl.parentElement;
+
+    function hideImmediately() {
+      clearTimeout(fadeTimer);
+      clearTimeout(hideTimer);
+      clearTimeout(tipTimer);
+      isShown = false;
+      closeMenu();
+      tipEl.classList.remove('on');
+      pillEl.classList.remove('shown', 'faint');
+      host.style.pointerEvents = 'none';
+      host.style.display = 'none';
+      if (activeVisibleEntry === entryRef) activeVisibleEntry = null;
+    }
+
+    function updatePosition() {
+      if (!mediaEl.isConnected || dismissedMedia.has(mediaEl)) {
+        destroy();
+        activeVideoOverlays.delete(mediaEl);
+        return;
+      }
+      if (!isShown && !isMenuOpen && !dragging) {
+        host.style.display = 'none';
+        host.style.pointerEvents = 'none';
+        return;
+      }
+      if (!isAudioTag && isInMiniplayerOrDecorative(mediaEl)) {
+        hideImmediately();
+        return;
+      }
+      const vRect = mediaEl.getBoundingClientRect();
+      const visibleW = Math.min(vRect.right, window.innerWidth) - Math.max(vRect.left, 0);
+      const visibleH = Math.min(vRect.bottom, window.innerHeight) - Math.max(vRect.top, 0);
+      if (
+        vRect.width < (isAudioTag ? 120 : 200) ||
+        vRect.height < (isAudioTag ? 24 : 120) ||
+        visibleW < 100 ||
+        visibleH < (isAudioTag ? 20 : 70)
+      ) {
+        hideImmediately();
+        return;
+      }
+      const fsEl = document.fullscreenElement;
+      const inFs = Boolean(fsEl && (fsEl === mediaEl || fsEl.contains(mediaEl)));
+      if (inFs && hideInFullscreen) {
+        hideImmediately();
+        return;
+      }
+      if (!inFs && !isMediaVisibleOnScreen(mediaEl, playerContainer, host, vRect)) {
+        hideImmediately();
+        return;
+      }
+
+      if (inFs) {
+        if (host.parentElement !== fsEl) fsEl.appendChild(host);
+      } else {
+        if (host.parentElement !== document.body) document.body.appendChild(host);
+      }
+
+      host.style.display = 'block';
+      host.style.pointerEvents = 'auto';
+      host.style.position = 'fixed';
+      host.style.right = 'auto';
+      host.style.bottom = 'auto';
+      pillEl.classList.toggle('compact', vRect.width < 340);
+      rootEl.classList.toggle('dark', detectDarkScheme());
+
+      const pillW = pillEl.offsetWidth || (vRect.width < 340 ? 96 : 156);
+      const pillH = pillEl.offsetHeight || 32;
+      const GAP = 6;
+      const MARGIN = 8;
+
+      const clampX = x => Math.max(MARGIN, Math.min(window.innerWidth - pillW - MARGIN, x));
+      const clampY = y => Math.max(MARGIN, Math.min(window.innerHeight - pillH - MARGIN, y));
+
+      if (inFs) {
+        // Tam ekranda sağ üstteki kapatma/bilgi ikonlarını örtmemek için üst orta veya sol üst kullan
+        const fsLeft = preferredCorner.endsWith('left')
+          ? 20
+          : preferredCorner === 'top-center'
+            ? clampX((window.innerWidth - pillW) / 2)
+            : clampX(window.innerWidth - pillW - 56);
+        const fsTop = preferredCorner.includes('bottom')
+          ? Math.max(MARGIN, window.innerHeight - pillH - 72)
+          : 14;
+        host.style.left = Math.round(fsLeft) + 'px';
+        host.style.top = Math.round(fsTop) + 'px';
+        return;
+      }
+
+      // Video dışında (üst/alt) veya köşe kapatma butonlarından uzak güvenli konum adayları
+      const candMap = {
+        'outside-top-right': {
+          fits: vRect.top >= pillH + GAP + 4,
+          left: clampX(vRect.right - pillW),
+          top: vRect.top - pillH - GAP,
+        },
+        'outside-top-left': {
+          fits: vRect.top >= pillH + GAP + 4,
+          left: clampX(vRect.left),
+          top: vRect.top - pillH - GAP,
+        },
+        'outside-bottom-right': {
+          fits: window.innerHeight - vRect.bottom >= pillH + GAP + 4,
+          left: clampX(vRect.right - pillW),
+          top: vRect.bottom + GAP,
+        },
+        'outside-bottom-left': {
+          fits: window.innerHeight - vRect.bottom >= pillH + GAP + 4,
+          left: clampX(vRect.left),
+          top: vRect.bottom + GAP,
+        },
+        'top-center': {
+          fits: true,
+          left: clampX(vRect.left + (vRect.width - pillW) / 2),
+          top: clampY(Math.max(vRect.top, 0) + 8),
+        },
+        'top-left': {
+          fits: true,
+          left: clampX(vRect.left + 10),
+          top: clampY(Math.max(vRect.top, 0) + 8),
+        },
+        'top-right': {
+          fits: true,
+          left: clampX(vRect.right - pillW - 10),
+          top: clampY(Math.max(vRect.top, 0) + 8),
+        },
+        'bottom-left': {
+          fits: true,
+          left: clampX(vRect.left + 10),
+          top: clampY(vRect.bottom - pillH - 48),
+        },
+        'bottom-right': {
+          fits: true,
+          left: clampX(vRect.right - pillW - 10),
+          top: clampY(vRect.bottom - pillH - 48),
+        },
+      };
+
+      const order = [
+        preferredCorner,
+        'outside-top-right',
+        'outside-bottom-right',
+        'top-center',
+        'top-left',
+        'top-right',
+      ].filter((v, i, arr) => candMap[v] && arr.indexOf(v) === i);
+
+      let chosen = null;
+      for (const name of order) {
+        const c = candMap[name];
+        if (!c.fits) continue;
+        // Sürüklenirken kullanıcının elindeki konumu kilitle; normal yerleşimde kapatma (✕) butonlarıyla çakışmayı önle!
+        if (!dragging && hasControlUnderRect(c.left, c.top, pillW, pillH, mediaEl, host)) {
+          continue;
+        }
+        chosen = c;
+        break;
+      }
+
+      if (!chosen) {
+        // Tüm köşelerde buton varsa sağ üst köşeden 54px sola kaydırarak kapatma (✕) butonunu serbest bırak
+        chosen = {
+          left: clampX(vRect.right - pillW - 54),
+          top: clampY(Math.max(vRect.top, 0) + 8),
+        };
+      }
+
+      host.style.left = Math.round(chosen.left) + 'px';
+      host.style.top = Math.round(chosen.top) + 'px';
+    }
+
+    function showOverlay() {
+      if (!overlayEnabled || dismissedMedia.has(mediaEl)) return;
+      if (!isAudioTag && isInMiniplayerOrDecorative(mediaEl)) return;
+      // Tekil çubuk kuralı: aynı anda 2-3 farklı videoda asla birden fazla VoltGet çubuğu görünmez!
+      if (activeVisibleEntry && activeVisibleEntry !== entryRef) {
+        activeVisibleEntry.hideImmediately();
+      }
+      activeVisibleEntry = entryRef;
+      isShown = true;
+      clearTimeout(fadeTimer);
+      clearTimeout(hideTimer);
+      updatePosition();
+      if (!isShown) return; // updatePosition görünmezlik/örtülme nedeniyle gizlediyse çık
+      pillEl.classList.add('shown');
+      pillEl.classList.remove('faint');
+      syncStreamFromBackground();
+      if (!isAudioTag && VIDEO_PORTAL_RE.test(location.hostname)) {
+        ensureLookup();
+      }
+      // MDM-tarzı otomatik solma: hareketsiz kalınca 1.8 sn sonra soluklaşır, 3 sn sonra tamamen gizlenir
+      fadeTimer = setTimeout(() => {
+        if (isMenuOpen || dragging || host.matches(':hover')) return;
+        pillEl.classList.add('faint');
+        hideTimer = setTimeout(() => {
+          if (!isMenuOpen && !dragging && !host.matches(':hover')) {
+            hideImmediately();
+          }
+        }, 2800);
+      }, 1800);
+    }
+
+    function scheduleFade() {
+      if (isMenuOpen || dragging) return;
+      clearTimeout(fadeTimer);
+      clearTimeout(hideTimer);
+      fadeTimer = setTimeout(() => {
+        if (isMenuOpen || dragging || host.matches(':hover')) return;
+        pillEl.classList.add('faint');
+        hideTimer = setTimeout(() => {
+          if (!isMenuOpen && !dragging && !host.matches(':hover')) {
+            hideImmediately();
+          }
+        }, 700);
+      }, 450);
+    }
 
     mediaEl.addEventListener('mouseenter', showOverlay);
     mediaEl.addEventListener('mousemove', showOverlay);
@@ -1638,6 +1860,7 @@
 
     host.addEventListener('mouseenter', () => {
       clearTimeout(fadeTimer);
+      clearTimeout(hideTimer);
       pillEl.classList.add('shown');
       pillEl.classList.remove('faint');
     });
@@ -1645,8 +1868,10 @@
 
     function destroy() {
       clearTimeout(fadeTimer);
+      clearTimeout(hideTimer);
       clearTimeout(tipTimer);
       clearTimeout(stateResetTimer);
+      if (activeVisibleEntry === entryRef) activeVisibleEntry = null;
       document.removeEventListener('click', onDocClick);
       document.removeEventListener('keydown', onDocKey);
       mediaEl.removeEventListener('encrypted', onEncrypted);
@@ -1662,9 +1887,9 @@
       host.remove();
     }
 
+    const entryRef = { host, updatePosition, hideImmediately, destroy };
     document.body.appendChild(host);
-    activeVideoOverlays.set(mediaEl, { host, updatePosition, destroy });
-    updatePosition();
+    activeVideoOverlays.set(mediaEl, entryRef);
 
     const initialResolved = resolveVideoOwnUrl(mediaEl);
     if (initialResolved.url && isRealMedia(initialResolved.url)) {
@@ -1692,7 +1917,8 @@
     });
   }
   window.addEventListener('resize', updateAllPositions, { passive: true });
-  window.addEventListener('scroll', updateAllPositions, { passive: true });
+  // capture: true ile iç kaydırılabilir (overflow: auto) akış/modal konteynerlerinde de 0px kayma!
+  window.addEventListener('scroll', updateAllPositions, { passive: true, capture: true });
   document.addEventListener('fullscreenchange', updateAllPositions);
 
   let scanTimer = null;
@@ -1709,6 +1935,7 @@
 
   const onSpaNav = () => {
     siteDismissed = false;
+    if (activeVisibleEntry) activeVisibleEntry.hideImmediately();
     setTimeout(scanAndAttachMedia, 400);
     setTimeout(scanAndAttachMedia, 1200);
   };
@@ -1720,7 +1947,7 @@
     observer.disconnect();
     document.removeEventListener('click', onAltClickCapture, true);
     window.removeEventListener('resize', updateAllPositions);
-    window.removeEventListener('scroll', updateAllPositions);
+    window.removeEventListener('scroll', updateAllPositions, true);
     document.removeEventListener('fullscreenchange', updateAllPositions);
     window.removeEventListener('yt-navigate-finish', onSpaNav);
     window.removeEventListener('popstate', onSpaNav);

@@ -1554,11 +1554,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           key ? [key, 'hideOverlayInFullscreen'] : ['hideOverlayInFullscreen']
         );
         sendResponse({
-          corner: (key && res[key]) || 'top-right',
+          corner: (key && res[key]) || 'outside-top-right',
           hideInFullscreen: !!res.hideOverlayInFullscreen,
         });
       } catch {
-        sendResponse({ corner: 'top-right', hideInFullscreen: false });
+        sendResponse({ corner: 'outside-top-right', hideInFullscreen: false });
       }
     })();
     return true;
