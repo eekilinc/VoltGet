@@ -1,5 +1,5 @@
 import { ChildProcess, execSync, spawn } from 'child_process';
-import { app, BrowserWindow, ipcMain, shell, Tray } from 'electron';
+import { app, BrowserWindow, ipcMain, net, shell, Tray } from 'electron';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -215,13 +215,16 @@ function resolveFfmpegPath(): string {
 }
 const ffmpegPath = resolveFfmpegPath();
 ensureBinDirOnPath(ffmpegPath);
+let cachedFfmpegOk: boolean | null = null;
 function isFfmpegOk(): boolean {
+  if (cachedFfmpegOk !== null) return cachedFfmpegOk;
   try {
-    execSync(`"${ffmpegPath}" -version`, { stdio: 'ignore' });
-    return true;
+    execSync(`"${ffmpegPath}" -version`, { stdio: 'ignore', windowsHide: true });
+    cachedFfmpegOk = true;
   } catch {
-    return false;
+    cachedFfmpegOk = false;
   }
+  return cachedFfmpegOk;
 }
 function loadConfig(): AppConfig {
   const raw = loadConfigUtil();
@@ -733,7 +736,11 @@ if (!gotTheLock) {
       });
       if (app.isPackaged && appConfig.appAutoUpdate !== false) {
         setTimeout(() => {
-          void checkForUpdates(false);
+          if (net.isOnline()) {
+            void checkForUpdates(false);
+          } else {
+            log.info('[Updater] Çevrimdışı ortam — açılış güncelleme kontrolü atlandı');
+          }
         }, 4000);
       }
     } catch {}
@@ -1023,6 +1030,32 @@ function processPending() {
   );
 }
 
+function handleFileCompleted(jobId: string, fp: string) {
+  if (!fp || !fs.existsSync(fp)) return;
+  maybeVirusScan(fp, !!appConfig.virusScanEnabled, text => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('download-log', { id: jobId, text });
+    }
+  });
+  if (appConfig.autoExtractArchives && isExtractableArchive(fp)) {
+    void extractArchiveFile({
+      archivePath: fp,
+      passwords: appConfig.archivePasswords || [],
+      deleteArchive: !!appConfig.archiveDeleteAfterExtract,
+      trashFile: p => shell.trashItem(p),
+    }).then(res => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('download-log', {
+          id: jobId,
+          text: res.ok
+            ? `📦 Arşiv otomatik çıkarıldı (${res.toolUsed}): ${res.extractedDir}`
+            : `⚠️ Arşiv otomatik çıkarılamadı: ${res.error}`,
+        });
+      }
+    });
+  }
+}
+
 const orchestrator = createDownloadOrchestrator({
   getAppConfig: () => appConfig,
   getMainWindow: () => mainWindow,
@@ -1046,6 +1079,7 @@ const orchestrator = createDownloadOrchestrator({
   getFfmpegPath: () => ffmpegPath,
   isFfmpegOk,
   isTemporaryOrPartialFile,
+  onFileCompleted: handleFileCompleted,
   notify: (title: string, body: string, opts?: { jobId?: string }) => {
     showAppNotification(title, body, opts);
   },
@@ -1133,6 +1167,32 @@ async function doStartDownload(id: string, opts: any) {
             fileSize: 0,
             date: Date.now(),
           });
+          // İndirilen torrent içeriğinde arşiv/dosya varsa ortak tamamlama kancasını (virüs tarama + oto-arşiv çıkarma) çalıştır
+          if (appConfig.autoExtractArchives || appConfig.virusScanEnabled) {
+            try {
+              const now = Date.now();
+              const scanDirs = [outDir];
+              const subDir = path.join(outDir, title);
+              if (fs.existsSync(subDir) && fs.statSync(subDir).isDirectory()) {
+                scanDirs.push(subDir);
+              }
+              for (const dir of scanDirs) {
+                for (const entry of fs.readdirSync(dir)) {
+                  const full = path.join(dir, entry);
+                  try {
+                    const st = fs.statSync(full);
+                    if (
+                      st.isFile() &&
+                      now - st.mtimeMs < 120_000 &&
+                      !isTemporaryOrPartialFile(entry)
+                    ) {
+                      handleFileCompleted(id, full);
+                    }
+                  } catch {}
+                }
+              }
+            } catch {}
+          }
           showAppNotification('Torrent tamamlandı (VoltGet)', title.slice(0, 60), { jobId: id });
         } else if (!cancelledIds.has(id) && !pausingIds.has(id)) {
           showAppNotification('Torrent hatası', `${title.slice(0, 40)} (kod ${code})`, {
@@ -1477,30 +1537,7 @@ function httpDeps() {
     getRetryPolicy: () => getRetryPolicyFrom(appConfig),
     getProxyAgent: () => getProxyAgent(appConfig.proxy as any),
     getRequestTimeoutMs: () => appConfig.requestTimeoutMs || 30000,
-    onFileCompleted: (jobId: string, fp: string) => {
-      maybeVirusScan(fp, !!appConfig.virusScanEnabled, text => {
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('download-log', { id: jobId, text });
-        }
-      });
-      if (appConfig.autoExtractArchives && isExtractableArchive(fp)) {
-        void extractArchiveFile({
-          archivePath: fp,
-          passwords: appConfig.archivePasswords || [],
-          deleteArchive: !!appConfig.archiveDeleteAfterExtract,
-          trashFile: p => shell.trashItem(p),
-        }).then(res => {
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send('download-log', {
-              id: jobId,
-              text: res.ok
-                ? `📦 Arşiv otomatik çıkarıldı (${res.toolUsed}): ${res.extractedDir}`
-                : `⚠️ Arşiv otomatik çıkarılamadı: ${res.error}`,
-            });
-          }
-        });
-      }
-    },
+    onFileCompleted: handleFileCompleted,
     resolveConflictPath: (p: string) => conflictManager.resolveConflictPath(p),
     updatePowerSaveBlocker,
     processPending,

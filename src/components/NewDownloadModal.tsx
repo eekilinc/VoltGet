@@ -131,6 +131,18 @@ export default function NewDownloadModal({
   } | null>(null);
   const [selectedZipNames, setSelectedZipNames] = useState<Set<string>>(new Set());
   const [zipDownloading, setZipDownloading] = useState(false);
+  // BitTorrent / Magnet önizleme & seçici dosya indirme
+  const [torrentLoading, setTorrentLoading] = useState(false);
+  const [torrentInfo, setTorrentInfo] = useState<{
+    kind: 'magnet' | 'torrent';
+    name: string;
+    infoHash: string;
+    totalSize?: number;
+    trackers?: string[];
+    aria2Installed: boolean;
+    files: Array<{ index: number; path: string; length: number }>;
+  } | null>(null);
+  const [selectedTorrentIndices, setSelectedTorrentIndices] = useState<Set<number>>(new Set());
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -162,7 +174,12 @@ export default function NewDownloadModal({
         window.api
           ?.readClipboard?.()
           .then((text: string) => {
-            if (text && (text.startsWith('http://') || text.startsWith('https://'))) {
+            if (
+              text &&
+              (text.startsWith('http://') ||
+                text.startsWith('https://') ||
+                text.startsWith('magnet:?'))
+            ) {
               setUrl(text);
             }
           })
@@ -173,6 +190,8 @@ export default function NewDownloadModal({
       setError('');
       setLoading(false);
       setStarting(false);
+      setTorrentInfo(null);
+      setSelectedTorrentIndices(new Set());
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, initialUrl, initialMode, initialGrabCategory]);
@@ -182,12 +201,18 @@ export default function NewDownloadModal({
   async function analyze(targetUrl?: string) {
     const u = (targetUrl || url).trim();
     if (!u) return;
+    if (/^magnet:\?|\.torrent($|\?)/i.test(u)) {
+      await handleInspectTorrent(u);
+      return;
+    }
     if (!window.api) {
       setError(t('apiMissing') || 'API not available');
       return;
     }
     setError('');
     setInfo(null);
+    setTorrentInfo(null);
+    setSelectedTorrentIndices(new Set());
     setLoading(true);
     try {
       const r = await window.api.analyzeUrl(u);
@@ -205,6 +230,10 @@ export default function NewDownloadModal({
 
   async function handleStart() {
     if (!url.trim() || starting) return;
+    if (torrentInfo && torrentInfo.files.length > 0 && selectedTorrentIndices.size === 0) {
+      setError('Lütfen torrent içinden en az bir dosya seçin.');
+      return;
+    }
     setStarting(true);
     try {
       const chosenFormat = info?.formats?.find(f => f.id === selectedFormat);
@@ -214,6 +243,13 @@ export default function NewDownloadModal({
         .filter(s => s.startsWith('http://') || s.startsWith('https://'));
 
       const resolvedDownloadUrl = info?.debridUrl || url.trim();
+      const selectedTorrentFiles =
+        torrentInfo &&
+        torrentInfo.files.length > 0 &&
+        selectedTorrentIndices.size > 0 &&
+        selectedTorrentIndices.size < torrentInfo.files.length
+          ? Array.from(selectedTorrentIndices).sort((a, b) => a - b)
+          : undefined;
       await onStartDownload({
         url: resolvedDownloadUrl,
         isHttp: info?.debridUrl ? true : undefined,
@@ -221,11 +257,12 @@ export default function NewDownloadModal({
         mirrors: mirrors.length ? mirrors : undefined,
         expectedHash: expectedHash.trim() ? expectedHash.trim() : undefined,
         hashAlgorithm: expectedHash.trim() ? hashAlgorithm : undefined,
+        selectedTorrentFiles,
         formatId: asAudio ? undefined : selectedFormat,
         outDir: targetDir || outDir,
         asAudio,
         isAudioOnly: chosenFormat?.isAudioOnly,
-        title: info?.title,
+        title: info?.title || torrentInfo?.name,
         speedLimitKB: speedLimitKB > 0 ? speedLimitKB : undefined,
         segments,
         clipStart: clipStart.trim() || undefined,
@@ -383,7 +420,57 @@ export default function NewDownloadModal({
       return true;
     }) || [];
 
+  async function handleInspectTorrent(targetSource?: string) {
+    const src = (targetSource ?? url).trim();
+    if (!src || !window.api?.inspectTorrent) return;
+    setError('');
+    setInfo(null);
+    setZipInfo(null);
+    setTorrentLoading(true);
+    setTorrentInfo(null);
+    try {
+      const res = await window.api.inspectTorrent(src);
+      if (!res?.ok) {
+        setError(`Torrent incelenemedi: ${res?.error || 'Bilinmeyen hata'}`);
+        return;
+      }
+      const files = Array.isArray(res.files) ? res.files : [];
+      setTorrentInfo({
+        kind: res.kind === 'magnet' ? 'magnet' : 'torrent',
+        name: res.name || 'Torrent',
+        infoHash: res.infoHash || '',
+        totalSize: typeof res.totalSize === 'number' ? res.totalSize : undefined,
+        trackers: Array.isArray(res.trackers) ? res.trackers : [],
+        aria2Installed: !!res.aria2Installed,
+        files,
+      });
+      setSelectedTorrentIndices(new Set(files.map((f: any) => Number(f.index))));
+      if (files.length > 0) {
+        toast.success(`Torrent içinde ${files.length} dosya bulundu`);
+      } else {
+        toast.success(`Magnet bağlantısı çözümlendi: ${res.name || 'Torrent'}`);
+      }
+    } catch (e: any) {
+      setError(`Torrent incelenemedi: ${String(e?.message || e)}`);
+    } finally {
+      setTorrentLoading(false);
+    }
+  }
+
+  async function handlePickTorrentFile() {
+    try {
+      const picked = await window.api?.selectTorrentFile?.();
+      if (picked) {
+        setUrl(picked);
+        await handleInspectTorrent(picked);
+      }
+    } catch (e: any) {
+      setError(String(e?.message || e));
+    }
+  }
+
   const looksLikeZip = /\.zip($|\?)/i.test(url.trim());
+  const looksLikeTorrent = /^magnet:\?|\.torrent($|\?)/i.test(url.trim());
   const videoFormats = info?.formats?.filter(f => !f.isAudioOnly && f.height > 0) || [];
   const audioFormats = info?.formats?.filter(f => f.isAudioOnly) || [];
 
@@ -614,8 +701,29 @@ export default function NewDownloadModal({
 
                   <button
                     type="button"
+                    onClick={handlePickTorrentFile}
+                    title="Bilgisayardan .torrent dosyası seç"
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 5,
+                      padding: '0 10px',
+                      background: 'var(--panel-2)',
+                      border: '1px solid var(--border)',
+                      borderRadius: 10,
+                      color: 'var(--text)',
+                      fontSize: 12,
+                      fontWeight: 600,
+                    }}
+                  >
+                    <Folder size={14} />
+                    <span>.torrent</span>
+                  </button>
+
+                  <button
+                    type="button"
                     onClick={() => analyze()}
-                    disabled={loading || !url.trim()}
+                    disabled={loading || torrentLoading || !url.trim()}
                     style={{
                       display: 'flex',
                       alignItems: 'center',
@@ -629,13 +737,17 @@ export default function NewDownloadModal({
                       fontWeight: 700,
                     }}
                   >
-                    {loading ? (
+                    {loading || torrentLoading ? (
                       <Loader2 size={15} style={{ animation: 'spin 1s linear infinite' }} />
                     ) : (
                       <Sparkles size={15} />
                     )}
                     <span>
-                      {loading ? t('scanningState') || 'Analiz...' : t('analyzeBtn') || 'Analiz Et'}
+                      {loading || torrentLoading
+                        ? t('scanningState') || 'Analiz...'
+                        : looksLikeTorrent
+                          ? 'Torrent Önizle'
+                          : t('analyzeBtn') || 'Analiz Et'}
                     </span>
                   </button>
 
@@ -668,6 +780,215 @@ export default function NewDownloadModal({
                   )}
                 </div>
               </div>
+
+              {/* BitTorrent / Magnet Seçici Dosya Önizlemesi */}
+              {torrentInfo && (
+                <div
+                  style={{
+                    background: 'var(--panel-2)',
+                    border: '1px solid var(--accent-solid)',
+                    borderRadius: 12,
+                    padding: 12,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div
+                        style={{
+                          fontSize: 12,
+                          fontWeight: 800,
+                          color: 'var(--text-bright)',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                        title={torrentInfo.name}
+                      >
+                        🧲 {torrentInfo.name}
+                      </div>
+                      <div style={{ fontSize: 11, color: 'var(--muted)', marginTop: 2 }}>
+                        {torrentInfo.kind === 'magnet' ? 'Magnet Bağlantısı' : '.torrent Dosyası'}
+                        {torrentInfo.totalSize ? ` • ${formatBytes(torrentInfo.totalSize)}` : ''}
+                        {torrentInfo.infoHash
+                          ? ` • Hash: ${torrentInfo.infoHash.slice(0, 12)}…`
+                          : ''}
+                      </div>
+                    </div>
+                    <span
+                      style={{
+                        fontSize: 11,
+                        fontWeight: 700,
+                        padding: '3px 8px',
+                        borderRadius: 999,
+                        background: torrentInfo.aria2Installed
+                          ? 'rgba(16, 185, 129, 0.14)'
+                          : 'rgba(239, 68, 68, 0.14)',
+                        color: torrentInfo.aria2Installed ? '#10b981' : '#ef4444',
+                      }}
+                    >
+                      {torrentInfo.aria2Installed ? '✓ aria2c hazır' : '✗ aria2c kurulu değil'}
+                    </span>
+                  </div>
+
+                  {!torrentInfo.aria2Installed && (
+                    <div
+                      style={{
+                        fontSize: 11,
+                        color: '#f59e0b',
+                        background: 'rgba(245, 158, 11, 0.1)',
+                        border: '1px solid rgba(245, 158, 11, 0.25)',
+                        borderRadius: 8,
+                        padding: '6px 10px',
+                      }}
+                    >
+                      BitTorrent indirmek için <code>aria2c</code> gereklidir: terminalde{' '}
+                      <code>winget install aria2.aria2</code> çalıştırabilirsiniz.
+                    </div>
+                  )}
+
+                  {torrentInfo.files.length > 0 ? (
+                    <>
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 8,
+                        }}
+                      >
+                        <div style={{ fontSize: 11, fontWeight: 700, color: 'var(--text)' }}>
+                          Seçili dosyalar: {selectedTorrentIndices.size}/{torrentInfo.files.length}{' '}
+                          (
+                          {formatBytes(
+                            torrentInfo.files
+                              .filter(f => selectedTorrentIndices.has(f.index))
+                              .reduce((sum, f) => sum + (f.length || 0), 0)
+                          )}
+                          )
+                        </div>
+                        <div style={{ display: 'flex', gap: 6 }}>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSelectedTorrentIndices(
+                                new Set(torrentInfo.files.map(f => f.index))
+                              )
+                            }
+                            style={{
+                              fontSize: 11,
+                              padding: '3px 8px',
+                              borderRadius: 6,
+                              border: '1px solid var(--border)',
+                              background: 'var(--panel-3)',
+                              color: 'var(--text)',
+                            }}
+                          >
+                            Tümünü Seç
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setSelectedTorrentIndices(new Set())}
+                            style={{
+                              fontSize: 11,
+                              padding: '3px 8px',
+                              borderRadius: 6,
+                              border: '1px solid var(--border)',
+                              background: 'var(--panel-3)',
+                              color: 'var(--text)',
+                            }}
+                          >
+                            Temizle
+                          </button>
+                        </div>
+                      </div>
+                      <div
+                        style={{
+                          maxHeight: 165,
+                          overflowY: 'auto',
+                          border: '1px solid var(--border)',
+                          borderRadius: 8,
+                          background: 'var(--panel-3)',
+                        }}
+                      >
+                        {torrentInfo.files.map(file => {
+                          const checked = selectedTorrentIndices.has(file.index);
+                          return (
+                            <label
+                              key={file.index}
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                gap: 8,
+                                padding: '6px 10px',
+                                borderBottom: '1px solid var(--border)',
+                                fontSize: 11,
+                                cursor: 'pointer',
+                              }}
+                            >
+                              <span
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: 8,
+                                  minWidth: 0,
+                                  overflow: 'hidden',
+                                }}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={e => {
+                                    const next = new Set(selectedTorrentIndices);
+                                    if (e.target.checked) next.add(file.index);
+                                    else next.delete(file.index);
+                                    setSelectedTorrentIndices(next);
+                                  }}
+                                />
+                                <span
+                                  style={{
+                                    overflow: 'hidden',
+                                    textOverflow: 'ellipsis',
+                                    whiteSpace: 'nowrap',
+                                  }}
+                                  title={file.path}
+                                >
+                                  {file.path}
+                                </span>
+                              </span>
+                              <span
+                                style={{
+                                  color: 'var(--muted)',
+                                  fontFamily: 'var(--font-mono)',
+                                  flexShrink: 0,
+                                }}
+                              >
+                                {formatBytes(file.length)}
+                              </span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    </>
+                  ) : (
+                    <div style={{ fontSize: 11, color: 'var(--muted)' }}>
+                      Magnet bağlantısının dosya listesi indirme başladığında eşlerden otomatik
+                      alınır.
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* Uzak ZIP Seçici İndirme Listesi */}
               {zipInfo && (

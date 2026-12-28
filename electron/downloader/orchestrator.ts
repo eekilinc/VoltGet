@@ -65,6 +65,7 @@ export interface OrchestratorDeps {
   getFfmpegPath: () => string;
   isFfmpegOk: () => boolean;
   isTemporaryOrPartialFile: (name: string) => boolean;
+  onFileCompleted?: (jobId: string, filePath: string) => void;
   notify?: (title: string, body: string, opts?: { jobId?: string }) => void;
   onProgress?: (info: { id: string; percent: number; speed: string; title: string }) => void;
 }
@@ -268,7 +269,7 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
     if (!opts.allowPlaylist) {
       args.push('--no-playlist');
     }
-    args.push('--newline', '--progress', '--continue');
+    args.push('--newline', '--progress', opts.noContinue ? '--no-continue' : '--continue');
 
     const ffmpegPath = deps.getFfmpegPath();
     if (ffmpegPath) {
@@ -290,7 +291,11 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
         opts.filename || (opts.title ? `${opts.title}.mp4` : `video_${Date.now()}.mp4`)
       );
       const actualOut = path.join(outDir, rawFileName);
-      const nativeUrl = rawOriginalUrl || finalUrl;
+      const isAudioSubPlaylist = /(?:sublist_aud|tracks-a|_aud\d*)\./i.test(rawOriginalUrl);
+      const nativeUrl =
+        isAudioSubPlaylist && finalUrl && finalUrl !== rawOriginalUrl
+          ? finalUrl
+          : rawOriginalUrl || finalUrl;
 
       const nativeHeaders: Record<string, string> = {
         'User-Agent':
@@ -548,6 +553,7 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
               fileSize: statSize,
               date: Date.now(),
             });
+            deps.onFileCompleted?.(id, actualOut);
           }
 
           if (mainWindow && !mainWindow.isDestroyed()) {
@@ -680,6 +686,7 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
             fileSize: res.size,
             date: Date.now(),
           });
+          deps.onFileCompleted?.(id, res.filePath);
           if (mainWindow && !mainWindow.isDestroyed()) {
             const { payload } = buildFfmpegDonePayload(id, 0, outDir, res.filePath, res.size);
             mainWindow.webContents.send('download-done', payload);
@@ -1007,6 +1014,29 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
         return;
       }
       const failed = (code ?? 1) !== 0;
+      // Kısmi dosya uyumsuzluğu (HTTP 416: Requested range not satisfiable) -> --no-continue ile temiz baştan 1 kez tekrar dene
+      if (
+        failed &&
+        !opts.noContinue &&
+        /HTTP Error 416|Requested range not satisfiable/i.test(ytDlpStderrTail)
+      ) {
+        log.info('[VoltGet] yt-dlp hit HTTP 416; retrying cleanly with --no-continue', {
+          id,
+          url: redactSecrets(finalUrl),
+        });
+        deps.activeDownloads.delete(id);
+        deps.activeOpts.delete(id);
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('download-log', {
+            id,
+            text: '🔄 Kısmi dosya uyumsuz (HTTP 416) — temiz baştan yeniden başlatılıyor...',
+          });
+        }
+        void doStartDownload(id, { ...opts, url: finalUrl, noContinue: true }).catch(e =>
+          log.error('[VoltGet] HTTP 416 retry failed', { error: String(e) })
+        );
+        return;
+      }
       // MDM-tarzı otomatik kurtarma: Cloudflare / 403 bot engelinde --impersonate chrome + generic:impersonate ile 1 kez tekrar dene
       if (failed && !isYouTube && !opts.impersonate && shouldImpersonateRetry(ytDlpStderrTail)) {
         log.info('[VoltGet] yt-dlp hit 403/Cloudflare; retrying with Chrome TLS impersonation', {
@@ -1086,13 +1116,6 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
 
       if (code === 0) {
         resetRetryAttempts(id);
-        if (downloadedFilePath && fs.existsSync(downloadedFilePath)) {
-          maybeVirusScan(downloadedFilePath, !!appConfig.virusScanEnabled, text => {
-            if (mainWindow && !mainWindow.isDestroyed()) {
-              mainWindow.webContents.send('download-log', { id, text });
-            }
-          });
-        }
         if (!downloadedFilePath || !fs.existsSync(downloadedFilePath)) {
           const newest = findNewestDownload(outDir, 45000, deps.isTemporaryOrPartialFile);
           if (newest) downloadedFilePath = newest;
@@ -1100,6 +1123,15 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
 
         let statSize = 0;
         if (downloadedFilePath && fs.existsSync(downloadedFilePath)) {
+          if (deps.onFileCompleted) {
+            deps.onFileCompleted(id, downloadedFilePath);
+          } else {
+            maybeVirusScan(downloadedFilePath, !!appConfig.virusScanEnabled, text => {
+              if (mainWindow && !mainWindow.isDestroyed()) {
+                mainWindow.webContents.send('download-log', { id, text });
+              }
+            });
+          }
           try {
             statSize = fs.statSync(downloadedFilePath).size;
           } catch {}

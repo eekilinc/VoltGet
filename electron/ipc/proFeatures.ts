@@ -368,4 +368,14 @@ export function registerProFeaturesIpc(deps: ProFeaturesIpcDeps) {
       return { ok: false, error: String(e?.message || e) };
     }
   });
+
+  ipcMain.handle('select-torrent-file', async () => {
+    const res = await dialog.showOpenDialog({
+      title: '.torrent Dosyası Seç',
+      properties: ['openFile'],
+      filters: [{ name: 'Torrent Dosyaları', extensions: ['torrent'] }],
+    });
+    if (res.canceled || !res.filePaths[0]) return null;
+    return res.filePaths[0];
+  });
 }

@@ -302,22 +302,77 @@ function decryptAes128(
   return Buffer.concat([decipher.update(data), decipher.final()]);
 }
 
+function parseRetryAfterMs(headerVal: string | null | undefined): number | null {
+  if (!headerVal) return null;
+  const trimmed = headerVal.trim();
+  if (!trimmed) return null;
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const secs = parseFloat(trimmed);
+    if (Number.isFinite(secs) && secs >= 0) {
+      return Math.min(15000, Math.round(secs * 1000));
+    }
+  }
+  const ts = Date.parse(trimmed);
+  if (Number.isFinite(ts)) {
+    return Math.min(15000, Math.max(250, ts - Date.now()));
+  }
+  return null;
+}
+
+async function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) {
+    signal?.throwIfAborted();
+    return;
+  }
+  await new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason ?? new Error('Aborted'));
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason ?? new Error('Aborted'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 async function fetchBufferWithRetry(
   fetchFn: typeof fetch,
   url: string,
   headers: Record<string, string>,
   signal?: AbortSignal,
-  retries = 3
+  retries = 3,
+  onRateLimit?: (status: number, waitMs: number) => void
 ): Promise<Buffer> {
   let lastErr: unknown;
-  for (let attempt = 0; attempt <= retries; attempt++) {
+  let maxAttempts = retries;
+  for (let attempt = 0; attempt <= maxAttempts; attempt++) {
     signal?.throwIfAborted();
     try {
       const res = await fetchFn(url, { headers, signal, redirect: 'follow' });
       if (!res.ok) {
         const err = new Error(`HTTP ${res.status}`);
-        // 403/404 kalıcı hata olabilir — 404/403'te boşuna uzun tekrar yapma
+        // 403/404/410 kalıcı hata olabilir — boşuna uzun tekrar yapma
         if (res.status === 403 || res.status === 404 || res.status === 410) {
+          throw err;
+        }
+        // 429 Too Many Requests / 503 Service Unavailable -> Retry-After veya üstel bekleme
+        if (res.status === 429 || res.status === 503) {
+          maxAttempts = Math.max(maxAttempts, 5);
+          const retryAfterMs = parseRetryAfterMs(res.headers?.get?.('retry-after'));
+          const waitMs =
+            retryAfterMs !== null ? retryAfterMs : Math.min(12000, 1200 * Math.pow(2, attempt));
+          onRateLimit?.(res.status, waitMs);
+          lastErr = err;
+          if (attempt < maxAttempts) {
+            await sleepAbortable(waitMs, signal);
+            continue;
+          }
           throw err;
         }
         throw err;
@@ -330,8 +385,8 @@ async function fetchBufferWithRetry(
       if (e?.message === 'HTTP 403' || e?.message === 'HTTP 404' || e?.message === 'HTTP 410') {
         throw e;
       }
-      if (attempt < retries) {
-        await new Promise(r => setTimeout(r, 400 * (attempt + 1)));
+      if (attempt < maxAttempts) {
+        await sleepAbortable(400 * (attempt + 1), signal);
       }
     }
   }
@@ -378,12 +433,39 @@ export async function downloadHlsNative(opts: NativeHlsDownloadOptions): Promise
   const concurrency = Math.max(1, Math.min(12, opts.concurrency ?? 6));
   const headers: Record<string, string> = { ...opts.headers };
 
+  let rateLimitHits = 0;
+  let throttleDelayMs = 0;
+  let activeCap = concurrency;
+  let activeWorkers = 0;
+  let rateLimitNotified = false;
+  const handleRateLimit = (status: number, waitMs: number) => {
+    rateLimitHits++;
+    throttleDelayMs =
+      waitMs === 0
+        ? 10
+        : Math.min(1500, rateLimitHits === 1 ? 350 : rateLimitHits === 2 ? 800 : 1400);
+    activeCap = Math.max(1, Math.min(activeCap, rateLimitHits >= 2 ? 1 : 2));
+    if (!rateLimitNotified) {
+      rateLimitNotified = true;
+      opts.onLog?.(
+        `⏳ Sunucu hız sınırı (HTTP ${status}) — eşzamanlı bağlantılar otomatik yavaşlatılıyor...`
+      );
+    }
+  };
+
   await fs.promises.mkdir(opts.tempDir, { recursive: true });
   opts.onLog?.('🌐 Native HLS motoru ile akış manifesti okunuyor...');
 
   let firstBuf: Buffer;
   try {
-    firstBuf = await fetchBufferWithRetry(fetchFn, opts.url, headers, opts.signal, 1);
+    firstBuf = await fetchBufferWithRetry(
+      fetchFn,
+      opts.url,
+      headers,
+      opts.signal,
+      2,
+      handleRateLimit
+    );
   } catch (firstErr: any) {
     const msg = String(firstErr?.message || firstErr);
     if (opts.signal?.aborted || !/HTTP\s+(403|404)/i.test(msg)) {
@@ -454,7 +536,14 @@ export async function downloadHlsNative(opts: NativeHlsDownloadOptions): Promise
     opts.onLog?.(
       `🎬 Varyant seçildi: ${best.height ? best.height + 'p' : 'En iyi'} (${variants.length} kalite bulundu${audioPlaylistUrl ? ', ayrı ses kanalı algılandı' : ''})`
     );
-    const varBuf = await fetchBufferWithRetry(fetchFn, best.url, headers, opts.signal, 2);
+    const varBuf = await fetchBufferWithRetry(
+      fetchFn,
+      best.url,
+      headers,
+      opts.signal,
+      2,
+      handleRateLimit
+    );
     playlistText = varBuf.toString('utf8');
     playlistUrl = best.url;
   }
@@ -480,7 +569,14 @@ export async function downloadHlsNative(opts: NativeHlsDownloadOptions): Promise
 
   let initBuf: Buffer | null = null;
   if (media.initSegmentUrl) {
-    initBuf = await fetchBufferWithRetry(fetchFn, media.initSegmentUrl, headers, opts.signal, 2);
+    initBuf = await fetchBufferWithRetry(
+      fetchFn,
+      media.initSegmentUrl,
+      headers,
+      opts.signal,
+      2,
+      handleRateLimit
+    );
     totalBytes += initBuf.length;
   }
 
@@ -488,8 +584,14 @@ export async function downloadHlsNative(opts: NativeHlsDownloadOptions): Promise
   const worker = async () => {
     while (true) {
       opts.signal?.throwIfAborted();
+      while (activeWorkers >= activeCap) {
+        await sleepAbortable(50, opts.signal);
+      }
       const idx = nextIdx++;
       if (idx >= total) return;
+      if (throttleDelayMs > 0) {
+        await sleepAbortable(throttleDelayMs, opts.signal);
+      }
       const seg = media.segments[idx];
       const segHeaders = seg.byteRange
         ? { ...headers, Range: `bytes=${seg.byteRange.start}-${seg.byteRange.end}` }
@@ -497,33 +599,52 @@ export async function downloadHlsNative(opts: NativeHlsDownloadOptions): Promise
 
       let clean: Buffer | null = null;
       let lastSegErr: unknown = null;
-      for (let mediaTry = 0; mediaTry < 3; mediaTry++) {
-        try {
-          let raw = await fetchBufferWithRetry(fetchFn, seg.url, segHeaders, opts.signal, 2);
-          if (seg.key && seg.key.method === 'AES-128') {
-            let keyBuf = keyCache.get(seg.key.uri);
-            if (!keyBuf) {
-              keyBuf = await fetchBufferWithRetry(fetchFn, seg.key.uri, headers, opts.signal, 2);
-              keyCache.set(seg.key.uri, keyBuf);
+      activeWorkers++;
+      try {
+        for (let mediaTry = 0; mediaTry < 3; mediaTry++) {
+          try {
+            let raw = await fetchBufferWithRetry(
+              fetchFn,
+              seg.url,
+              segHeaders,
+              opts.signal,
+              2,
+              handleRateLimit
+            );
+            if (seg.key && seg.key.method === 'AES-128') {
+              let keyBuf = keyCache.get(seg.key.uri);
+              if (!keyBuf) {
+                keyBuf = await fetchBufferWithRetry(
+                  fetchFn,
+                  seg.key.uri,
+                  headers,
+                  opts.signal,
+                  2,
+                  handleRateLimit
+                );
+                keyCache.set(seg.key.uri, keyBuf);
+              }
+              raw = decryptAes128(raw, keyBuf, seg.sequence, seg.key.iv);
             }
-            raw = decryptAes128(raw, keyBuf, seg.sequence, seg.key.iv);
-          }
-          const stripped = stripFakeSegmentHeader(raw);
-          if (isImageOnlyOrEmptySegment(stripped)) {
-            lastSegErr = new Error('Parça yalnızca resim veya boş veri döndü');
-            if (mediaTry < 2) {
-              await new Promise(r => setTimeout(r, 350 * (mediaTry + 1)));
-              continue;
+            const stripped = stripFakeSegmentHeader(raw);
+            if (isImageOnlyOrEmptySegment(stripped)) {
+              lastSegErr = new Error('Parça yalnızca resim veya boş veri döndü');
+              if (mediaTry < 2) {
+                await sleepAbortable(350 * (mediaTry + 1), opts.signal);
+                continue;
+              }
+              break;
             }
+            clean = stripped;
+            break;
+          } catch (e: any) {
+            if (opts.signal?.aborted) throw e;
+            lastSegErr = e;
             break;
           }
-          clean = stripped;
-          break;
-        } catch (e: any) {
-          if (opts.signal?.aborted) throw e;
-          lastSegErr = e;
-          break;
         }
+      } finally {
+        activeWorkers--;
       }
 
       if (!clean) {
@@ -601,7 +722,8 @@ export async function downloadHlsNative(opts: NativeHlsDownloadOptions): Promise
         audioPlaylistUrl,
         headers,
         opts.signal,
-        2
+        2,
+        handleRateLimit
       );
       const audioMedia = parseHlsMediaPlaylist(audioManifestBuf.toString('utf8'), audioPlaylistUrl);
       if (!audioMedia.isEncryptedDrm && audioMedia.segments.length > 0) {
@@ -611,17 +733,43 @@ export async function downloadHlsNative(opts: NativeHlsDownloadOptions): Promise
         const aWorker = async () => {
           while (true) {
             opts.signal?.throwIfAborted();
+            while (activeWorkers >= activeCap) {
+              await sleepAbortable(50, opts.signal);
+            }
             const idx = aNext++;
             if (idx >= audioTotal) return;
+            if (throttleDelayMs > 0) {
+              await sleepAbortable(throttleDelayMs, opts.signal);
+            }
             const seg = audioMedia.segments[idx];
-            let raw = await fetchBufferWithRetry(fetchFn, seg.url, headers, opts.signal, 3);
-            if (seg.key && seg.key.method === 'AES-128') {
-              let keyBuf = keyCache.get(seg.key.uri);
-              if (!keyBuf) {
-                keyBuf = await fetchBufferWithRetry(fetchFn, seg.key.uri, headers, opts.signal, 2);
-                keyCache.set(seg.key.uri, keyBuf);
+            activeWorkers++;
+            let raw: Buffer;
+            try {
+              raw = await fetchBufferWithRetry(
+                fetchFn,
+                seg.url,
+                headers,
+                opts.signal,
+                3,
+                handleRateLimit
+              );
+              if (seg.key && seg.key.method === 'AES-128') {
+                let keyBuf = keyCache.get(seg.key.uri);
+                if (!keyBuf) {
+                  keyBuf = await fetchBufferWithRetry(
+                    fetchFn,
+                    seg.key.uri,
+                    headers,
+                    opts.signal,
+                    2,
+                    handleRateLimit
+                  );
+                  keyCache.set(seg.key.uri, keyBuf);
+                }
+                raw = decryptAes128(raw, keyBuf, seg.sequence, seg.key.iv);
               }
-              raw = decryptAes128(raw, keyBuf, seg.sequence, seg.key.iv);
+            } finally {
+              activeWorkers--;
             }
             const clean = stripFakeSegmentHeader(raw);
             const segPath = path.join(opts.tempDir, `aseg_${String(idx).padStart(6, '0')}.bin`);

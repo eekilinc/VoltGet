@@ -41,6 +41,7 @@ const api = {
     getRemoteStatus: () => electron_1.ipcRenderer.invoke('get-remote-status'),
     toggleRemoteServer: payload => electron_1.ipcRenderer.invoke('toggle-remote-server', payload),
     inspectTorrent: (source) => electron_1.ipcRenderer.invoke('inspect-torrent', source),
+    selectTorrentFile: () => electron_1.ipcRenderer.invoke('select-torrent-file'),
     onOpenLinkGrabber: cb => subscribe('open-link-grabber', cb),
     toggleMiniMode: (show) => electron_1.ipcRenderer.invoke('toggle-mini-mode', show),
     getMiniModeState: () => electron_1.ipcRenderer.invoke('get-mini-mode-state'),

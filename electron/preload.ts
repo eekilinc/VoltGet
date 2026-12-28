@@ -41,6 +41,7 @@ const api: DesktopApi = {
   getRemoteStatus: () => ipcRenderer.invoke('get-remote-status'),
   toggleRemoteServer: payload => ipcRenderer.invoke('toggle-remote-server', payload),
   inspectTorrent: (source: string) => ipcRenderer.invoke('inspect-torrent', source),
+  selectTorrentFile: () => ipcRenderer.invoke('select-torrent-file'),
   onOpenLinkGrabber: cb => subscribe('open-link-grabber', cb),
   toggleMiniMode: (show?: boolean) => ipcRenderer.invoke('toggle-mini-mode', show),
   getMiniModeState: () => ipcRenderer.invoke('get-mini-mode-state'),

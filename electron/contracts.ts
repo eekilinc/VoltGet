@@ -328,6 +328,7 @@ export interface DesktopApi {
     error?: string;
   }>;
   inspectTorrent(source: string): Promise<any>;
+  selectTorrentFile(): Promise<string | null>;
   onOpenLinkGrabber: Listen<{ url: string; filterCategory?: string }>;
   toggleMiniMode(show?: boolean): Promise<{ visible: boolean }>;
   getMiniModeState(): Promise<{ visible: boolean }>;

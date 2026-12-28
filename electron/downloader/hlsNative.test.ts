@@ -268,4 +268,70 @@ describe('hlsNative (Chromium-TLS Native HLS Downloader)', () => {
     });
     expect(fs.readFileSync(res.filePath).equals(Buffer.concat([seg0, seg2]))).toBe(true);
   });
+
+  it('backs off and recovers cleanly when HLS server returns HTTP 429 with Retry-After', async () => {
+    const seg0 = makeValidTsPacket(3, 0x77);
+    const seg1 = makeValidTsPacket(3, 0x88);
+    let seg0Hits = 0;
+    let seg1Hits = 0;
+    const logs: string[] = [];
+
+    const server = http.createServer((req, res) => {
+      if (req.url === '/rate.m3u8') {
+        res.writeHead(200);
+        res.end('#EXTM3U\n#EXTINF:4,\ns0.ts\n#EXTINF:4,\ns1.ts\n#EXT-X-ENDLIST');
+        return;
+      }
+      if (req.url === '/s0.ts') {
+        seg0Hits++;
+        if (seg0Hits <= 2) {
+          res.writeHead(429, { 'Retry-After': '0' });
+          res.end('Too Many Requests');
+          return;
+        }
+        res.writeHead(200);
+        res.end(seg0);
+        return;
+      }
+      if (req.url === '/s1.ts') {
+        seg1Hits++;
+        if (seg1Hits === 1) {
+          res.writeHead(503, { 'Retry-After': '0' });
+          res.end('Service Unavailable');
+          return;
+        }
+        res.writeHead(200);
+        res.end(seg1);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    server.listen(0, '127.0.0.1');
+    cleanups.push(() => {
+      server.closeAllConnections();
+      server.close();
+    });
+    await once(server, 'listening');
+    const port = (server.address() as import('net').AddressInfo).port;
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vg-hls-429-'));
+    cleanups.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    const outPath = path.join(tmpDir, 'out429.mp4');
+
+    const res = await downloadHlsNative({
+      url: `http://127.0.0.1:${port}/rate.m3u8`,
+      outPath,
+      tempDir: path.join(tmpDir, 'tmp'),
+      headers: {},
+      concurrency: 4,
+      isFfmpegOk: false,
+      onLog: msg => logs.push(msg),
+    });
+
+    expect(seg0Hits).toBe(3);
+    expect(seg1Hits).toBe(2);
+    expect(logs.some(l => /HTTP 429|HTTP 503/.test(l))).toBe(true);
+    expect(fs.readFileSync(res.filePath).equals(Buffer.concat([seg0, seg1]))).toBe(true);
+  });
 });
