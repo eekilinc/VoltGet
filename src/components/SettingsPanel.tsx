@@ -775,6 +775,30 @@ export default function SettingsPanel() {
           style={{
             display: 'flex',
             gap: 8,
+            alignItems: 'flex-start',
+            marginTop: 10,
+            fontSize: 12,
+            cursor: 'pointer',
+          }}
+        >
+          <input
+            type="checkbox"
+            style={{ marginTop: 2 }}
+            checked={cfg.showStartDownloadDialog !== false}
+            onChange={e => saveCfg({ showStartDownloadDialog: e.target.checked })}
+          />
+          <span>
+            <strong>İndirme başlamadan önce kayıt penceresini göster</strong>
+            <div style={{ fontSize: 11, color: 'var(--muted)', marginTop: 2 }}>
+              Açıkken kayıt klasörü, dosya adı ve kalite sorulur; kapalıysa tarayıcı indirmeleri
+              sormadan doğrudan varsayılan klasöre iner.
+            </div>
+          </span>
+        </label>
+        <label
+          style={{
+            display: 'flex',
+            gap: 8,
             alignItems: 'center',
             marginTop: 10,
             fontSize: 12,

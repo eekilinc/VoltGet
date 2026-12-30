@@ -28,7 +28,8 @@ export const AppConfigSchema = z.object({
   // 1. Dosya çakışma politikası
   fileConflictAction: z.enum(['ask', 'resume', 'overwrite', 'rename', 'skip']).default('rename'),
   rememberConflictChoice: z.boolean().default(false),
-  // 2. İlerleme ve Bitirme diyalogları
+  // 2. Başlatma, İlerleme ve Bitirme diyalogları
+  showStartDownloadDialog: z.boolean().default(true),
   showProgressDialog: z.boolean().default(true),
   completionDialog: z.boolean().default(true),
   // 3. Otomatik yeniden deneme

@@ -114,6 +114,7 @@ function DialogApp() {
   const startingRef = useRef(false);
   const [speedLimitKB, setSpeedLimitKB] = useState<number>(0);
   const [trackInDialog, setTrackInDialog] = useState<boolean>(true);
+  const [dontAskAgain, setDontAskAgain] = useState<boolean>(false);
   const [copiedUrl, setCopiedUrl] = useState<boolean>(false);
 
   // Gelişmiş video seçenekleri
@@ -289,7 +290,11 @@ function DialogApp() {
     };
   }, [customTitle]);
 
-  const processParsedFormats = (allFormats: any[], vFormats?: any[]) => {
+  const processParsedFormats = (
+    allFormats: any[],
+    vFormats?: any[],
+    preferredFormatId?: string
+  ) => {
     const validVideo = (
       vFormats || allFormats.filter((f: any) => !f.isAudioOnly && f.height)
     ).filter((f: any) => f.height && f.height > 0);
@@ -298,8 +303,15 @@ function DialogApp() {
       (a: number, b: number) => b - a
     );
     setAvailableHeights(heights);
-    if (validVideo.length > 0) setSelectedFormat(validVideo[0].id);
-    else setSelectedFormat('best');
+    if (preferredFormatId && validVideo.some((f: any) => f.id === preferredFormatId)) {
+      setSelectedFormat(preferredFormatId);
+    } else if (preferredFormatId && preferredFormatId !== 'best') {
+      setSelectedFormat(preferredFormatId);
+    } else if (validVideo.length > 0) {
+      setSelectedFormat(validVideo[0].id);
+    } else {
+      setSelectedFormat('best');
+    }
   };
 
   const applyData = (d: any) => {
@@ -309,6 +321,7 @@ function DialogApp() {
     setActiveJobId(null);
     activeJobIdRef.current = null;
     setDoneInfo(null);
+    setDontAskAgain(false);
     setHashState({ loading: false, value: '', error: '' });
     setExtractState({ loading: false, message: '' });
     startingRef.current = false;
@@ -323,13 +336,25 @@ function DialogApp() {
     const targetUrl = isVideoSite && !d.resolvedVideoUrl ? pageUrl : rawUrl;
     setData({ ...d, url: targetUrl, pageUrl, rawStreamUrl: rawUrl });
 
-    if (d.clipStart) {
-      setClipStart(String(d.clipStart));
+    const preferredFmt = d.selectedFormatId || d.formatId || '';
+    if (
+      d.clipStart ||
+      d.clipEnd ||
+      d.subtitleLang ||
+      d.audioLang ||
+      d.container ||
+      d.embedThumbnail
+    ) {
       setShowVideoExtras(true);
-    } else {
-      setClipStart('');
-      setClipEnd('');
     }
+    setClipStart(d.clipStart ? String(d.clipStart) : '');
+    setClipEnd(d.clipEnd ? String(d.clipEnd) : '');
+    setSubtitleLang(d.subtitleLang ? String(d.subtitleLang) : 'none');
+    setEmbedSubtitles(d.embedSubtitles !== false);
+    setSubtitleOnly(!!d.subtitleOnly);
+    setAudioLang(d.audioLang ? String(d.audioLang) : '');
+    setContainer(d.container === 'mkv' || d.container === 'webm' ? d.container : 'mp4');
+    setEmbedThumbnail(!!d.embedThumbnail);
     setSubtitlesList(Array.isArray(d.subtitles) ? d.subtitles : []);
     setAudioLanguages(Array.isArray(d.audioLanguages) ? d.audioLanguages : []);
     setIsAudioMode(!!(d.asAudio || profile === 'audio'));
@@ -346,18 +371,19 @@ function DialogApp() {
         { id: 'best', resolution: 'Tam Film / Dizi Videosu', ext: 'mp4', note: 'Orijinal Kalite' },
       ]);
       setAvailableHeights([]);
-      setSelectedFormat('best');
+      setSelectedFormat(preferredFmt || 'best');
       setLoading(false);
     } else if (profile === 'youtube' || profile === 'social') {
       if (d.formats && Array.isArray(d.formats) && d.formats.length > 0) {
-        processParsedFormats(d.formats, d.videoFormats);
+        processParsedFormats(d.formats, d.videoFormats, preferredFmt);
       } else {
+        if (preferredFmt) setSelectedFormat(preferredFmt);
         setLoading(true);
         window.api
           ?.analyzeUrl?.(targetUrl)
           .then((info: any) => {
             if (info && info.formats) {
-              processParsedFormats(info.formats, info.videoFormats);
+              processParsedFormats(info.formats, info.videoFormats, preferredFmt);
               if (Array.isArray(info.subtitles)) setSubtitlesList(info.subtitles);
               if (Array.isArray(info.audioLanguages)) setAudioLanguages(info.audioLanguages);
               if (info.title && (!cleanTitle || cleanTitle === 'Medya_Indirme')) {
@@ -1514,27 +1540,59 @@ function DialogApp() {
               flexShrink: 0,
             }}
           >
-            <label
+            <div
               style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: 7,
-                fontSize: 11,
-                color: 'var(--muted)',
-                cursor: 'pointer',
+                display: 'flex',
+                justifyContent: 'space-between',
+                gap: 10,
+                flexWrap: 'wrap',
               }}
             >
-              <input
-                type="checkbox"
-                checked={trackInDialog}
-                onChange={e => {
-                  const val = e.target.checked;
-                  setTrackInDialog(val);
-                  window.api?.setConfig?.({ showProgressDialog: val })?.catch?.(() => {});
+              <label
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  fontSize: 11,
+                  color: 'var(--muted)',
+                  cursor: 'pointer',
                 }}
-              />
-              <span>İndirmeyi bu pencerede canlı takip et (ana pencereyi öne getirme)</span>
-            </label>
+              >
+                <input
+                  type="checkbox"
+                  checked={trackInDialog}
+                  onChange={e => {
+                    const val = e.target.checked;
+                    setTrackInDialog(val);
+                    window.api?.setConfig?.({ showProgressDialog: val })?.catch?.(() => {});
+                  }}
+                />
+                <span>Bu pencerede canlı takip et</span>
+              </label>
+
+              <label
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  fontSize: 11,
+                  color: 'var(--muted)',
+                  cursor: 'pointer',
+                }}
+                title="İşaretlenirse sonraki indirmeler sormadan doğrudan başlar (Ayarlar'dan tekrar açılabilir)"
+              >
+                <input
+                  type="checkbox"
+                  checked={dontAskAgain}
+                  onChange={e => {
+                    const val = e.target.checked;
+                    setDontAskAgain(val);
+                    window.api?.setConfig?.({ showStartDownloadDialog: !val })?.catch?.(() => {});
+                  }}
+                />
+                <span>Bundan sonra doğrudan indir</span>
+              </label>
+            </div>
 
             <div style={{ display: 'flex', gap: 8 }}>
               <button

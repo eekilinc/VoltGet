@@ -27,6 +27,7 @@ export interface SniffHandlerDeps {
   setLastDownloadDialogData: (data: any) => void;
   analyzeUrl: (url: string) => Promise<any>;
   isFullscreenDndActive?: () => Promise<boolean> | boolean;
+  shouldShowStartDialog?: () => boolean;
   onSilentEnqueue?: (data: any) => Promise<void> | void;
 }
 
@@ -156,6 +157,15 @@ export function createSniffHandler(deps: SniffHandlerDeps) {
       // Web scripti veya stillerini indirme penceresinde açma
       if (shouldIgnoreSniffUrl(resolvedUrl, data.filename)) {
         log.info('[VoltGet] Ignored web script in sniff handler:', { resolvedUrl });
+        return;
+      }
+
+      // Kullanıcı "Doğrudan indir (başlatma penceresini gösterme)" seçtiyse sormadan hemen başlat
+      if (deps.shouldShowStartDialog && !deps.shouldShowStartDialog() && deps.onSilentEnqueue) {
+        log.info('[VoltGet] showStartDownloadDialog disabled; starting download directly', {
+          resolvedUrl,
+        });
+        await deps.onSilentEnqueue({ ...data, url: resolvedUrl });
         return;
       }
 

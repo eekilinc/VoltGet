@@ -449,6 +449,21 @@ const sniffController = createSniffServer({
     return videoLookupService.lookup(data.url);
   },
   handleQuickDownload: async (data: any) => {
+    // Kullanıcı "İndirme başlamadan önce kayıt penceresini göster" ayarını açık tuttuysa
+    // doğrudan varsayılan klasöre indirmek yerine seçili kalite/ayarlarla kayıt penceresini aç!
+    if (appConfig.showStartDownloadDialog !== false && !data.skipDialog) {
+      createDownloadDialogWindow({
+        ...data,
+        url: data.url,
+        rawUrl: data.rawUrl || data.url,
+        pageUrl: data.pageUrl || data.url,
+        selectedFormatId: data.formatId,
+        userInitiated: true,
+        showDialog: true,
+      });
+      return { id: 'dialog', openedDialog: true };
+    }
+
     const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
     const opts = {
       url: data.url,
@@ -542,15 +557,22 @@ const sniffHandler = createSniffHandler({
     if (!appConfig.fullscreenDnd) return false;
     return isFullscreenAppActive();
   },
+  shouldShowStartDialog: () => appConfig.showStartDownloadDialog !== false,
   onSilentEnqueue: async (data: any) => {
     const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
     const opts = {
       url: data.url,
       rawUrl: data.rawUrl || data.url,
       pageUrl: data.pageUrl,
+      referer: data.referer || undefined,
+      origin: data.origin || undefined,
+      userAgent: data.userAgent || undefined,
+      type: data.type || undefined,
       title: data.title || data.filename,
       filename: data.filename,
       cookie: data.cookie,
+      asAudio: data.asAudio,
+      formatId: data.formatId,
       isHttp: !!data.isGenericDownload,
       outDir: getDefaultDownloadDir(),
     };

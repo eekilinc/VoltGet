@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "VoltGet Download Manager",
   "short_name": "VoltGet",
-  "version": "1.6.6",
+  "version": "1.6.7",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEArGsFqXxsxgNNo90Tw4U9e7WkYJs5l1UP56qOGiGfvcV0MKZBloXQKZQmTBVcF86biGO6lFGRT55vXXVTD2Q64X4GJYgGEvPTBPkHfRtgzEFGgOhiy9WEC8gwPPgWZq/bRyqyO8EcVoYOXWOJxI99Wa5iSsOkdq2t2CdRnt3warRsvv1bQ4072oZPkPvYJVesVYQYTE5uqqA8MMYLogY79kuhUcJIqS8vjXDA3Vnoi+g/zZnWZ79uF8hkAoRwOlK4ZCizYcvvt3KSceAcnRGTj3wXByiVB5MKaX6fmSkGw5geUN1nFa3A1aBrv6KSQPGIODg/cL2v+crvittFWQVQMwIDAQAB",
   "description": "Ultra hızlı çok parçalı indirme yöneticisi: video/medya yakalama, Shadow DOM indirme çubuğu ve akıllı tarayıcı entegrasyonu.",
   "permissions": [
