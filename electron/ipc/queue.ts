@@ -61,11 +61,11 @@ export function registerQueueIpc(deps: QueueIpcDeps) {
     if (!deps.canStart()) {
       deps.pendingQueue.push({ id, opts });
       deps.send('download-queued', { id, opts, position: deps.pendingQueue.length });
-      deps.send('switch-to-download-tab', {});
+      if (!opts?.keepDialogOpen) deps.send('switch-to-download-tab', {});
       return { id, queued: true, position: deps.pendingQueue.length };
     }
     void Promise.resolve(deps.doStartDownload(id, opts)).catch(() => {});
-    deps.send('switch-to-download-tab', {});
+    if (!opts?.keepDialogOpen) deps.send('switch-to-download-tab', {});
     return { id, outDir: deps.getSiteFolder(opts.outDir || deps.getDefaultDir(), opts.url) };
   });
 

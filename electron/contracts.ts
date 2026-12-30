@@ -101,6 +101,7 @@ export interface NativeHostStatus {
   installed: boolean;
   manifestDir: string;
   chromiumOriginsCount: number;
+  defaultExtensionId?: string;
 }
 export interface DownloadDone {
   id: string;
@@ -387,7 +388,10 @@ export interface DesktopApi {
   copyExtensionToken(): Promise<boolean>;
   getExtensionPath(browser?: string): Promise<{ path: string; exists: boolean }>;
   detectInstalledBrowsers(): Promise<InstalledBrowserInfo[]>;
-  launchBrowserExtensions(browserId?: string): Promise<{
+  launchBrowserExtensions(
+    browserId?: string,
+    opts?: { openFolder?: boolean }
+  ): Promise<{
     success: boolean;
     error?: string;
     browser?: InstalledBrowserInfo;

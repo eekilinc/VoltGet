@@ -4,6 +4,7 @@ import path from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   buildChromiumOrigins,
+  DEFAULT_CHROMIUM_EXTENSION_ID,
   detectInstalledBrowsers,
   getNativeHostStatus,
   registerNativeMessagingHost,
@@ -64,17 +65,53 @@ describe('extensionInstaller', () => {
     );
 
     expect(res.success).toBe(true);
-    expect(res.registeredBrowsers).toEqual(['Firefox', 'Chrome', 'Edge', 'Brave']);
-    expect(runner).toHaveBeenCalledTimes(4);
+    expect(res.registeredBrowsers).toEqual([
+      'Firefox',
+      'Chrome',
+      'Edge',
+      'Brave',
+      'Opera',
+      'Opera GX',
+      'Vivaldi',
+      'Chromium',
+    ]);
+    expect(runner).toHaveBeenCalledTimes(8);
 
     const status = getNativeHostStatus(dir);
     expect(status.installed).toBe(true);
-    expect(status.chromiumOriginsCount).toBe(1);
+    expect(status.chromiumOriginsCount).toBe(2);
+    expect(status.defaultExtensionId).toBe(DEFAULT_CHROMIUM_EXTENSION_ID);
 
     const savedToken = fs.readFileSync(
       path.join(dir, 'native-messaging', 'nm-pairing.token'),
       'utf8'
     );
     expect(savedToken).toBe(token);
+  });
+
+  it('registers all Chromium browsers automatically using the fixed default extension ID when no custom ID is provided', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'voltget-nm-default-'));
+    tmpDirs.push(dir);
+    const runner = vi.fn(() => true);
+    const res = registerNativeMessagingHost(
+      {
+        userDataDir: dir,
+        appExePath: 'C:\\VoltGet\\VoltGet.exe',
+        nmHostJsPath: 'C:\\VoltGet\\dist\\electron\\nm_host.js',
+        token: 'a'.repeat(64),
+      },
+      runner
+    );
+    expect(res.success).toBe(true);
+    expect(res.registeredBrowsers).toContain('Chrome');
+    expect(res.registeredBrowsers).toContain('Edge');
+    expect(res.registeredBrowsers).toContain('Opera');
+    expect(res.registeredBrowsers).toContain('Vivaldi');
+    const chromeManifest = JSON.parse(
+      fs.readFileSync(path.join(dir, 'native-messaging', 'com.voltget.nm.chrome.json'), 'utf8')
+    );
+    expect(chromeManifest.allowed_origins).toEqual([
+      `chrome-extension://${DEFAULT_CHROMIUM_EXTENSION_ID}/`,
+    ]);
   });
 });

@@ -27,6 +27,7 @@ import {
   Zap,
 } from './components/icons';
 import AboutPanel from './components/AboutPanel';
+import CompletionDialog, { type CompletedDownloadItem } from './components/CompletionDialog';
 import ExtensionInstallModal from './components/ExtensionInstallModal';
 import FileConflictDialog from './components/FileConflictDialog';
 import FileExplorer from './components/FileExplorer';
@@ -40,7 +41,6 @@ import { useToast } from './context/ToastContext';
 import { useAppBootstrap } from './hooks/useAppBootstrap';
 import { type JobCategory, type JobFilterTab, useJobFilter } from './hooks/useJobFilter';
 import { useJobs } from './hooks/useJobs';
-import { formatBytes } from './utils/speed';
 
 export type { Job };
 
@@ -65,8 +65,17 @@ export default function App() {
   const [newDownloadMode, setNewDownloadMode] = useState<'single' | 'batch' | 'grabber'>('single');
   const [newDownloadGrabCat, setNewDownloadGrabCat] = useState<string>('all');
   const [isExtModalOpen, setIsExtModalOpen] = useState(false);
+  const [extBannerDismissed, setExtBannerDismissed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('voltget_ext_banner_dismissed') === '1';
+    } catch {
+      return false;
+    }
+  });
   const [conflictInfo, setConflictInfo] = useState<any>(null);
-  const [completedInfo, setCompletedInfo] = useState<any>(null);
+  const [completedItems, setCompletedItems] = useState<CompletedDownloadItem[]>([]);
+  const jobStartTimesRef = useRef<Map<string, number>>(new Map());
+  const jobsRef = useRef<Job[]>([]);
   const [isDragging, setIsDragging] = useState(false);
   const [filesRefreshKey, setFilesRefreshKey] = useState(0);
   const [sniffCount, setSniffCount] = useState(0);
@@ -107,6 +116,16 @@ export default function App() {
   } = useAppBootstrap(hasApi);
 
   const { counts } = useJobFilter(jobs);
+
+  // Track latest jobs & start timestamps for rich completion stats
+  useEffect(() => {
+    jobsRef.current = jobs;
+    for (const j of jobs) {
+      if (j.status === 'downloading' && !jobStartTimesRef.current.has(j.id)) {
+        jobStartTimesRef.current.set(j.id, Date.now());
+      }
+    }
+  }, [jobs]);
 
   // Global IPC listeners
   useEffect(() => {
@@ -150,12 +169,41 @@ export default function App() {
       }),
       window.api.onDone((d: any) => {
         if (d?.code === 0 && d?.filePath) {
+          const matchedJob = jobsRef.current.find(j => j.id === d.id);
+          const startedAt = jobStartTimesRef.current.get(d.id);
+          jobStartTimesRef.current.delete(d.id);
+          // Kayan indirme penceresi bu işin canlı ilerleme/tamamlandı ekranını zaten gösteriyorsa ana pencerede çift açma
+          if (matchedJob?.opts?.keepDialogOpen) return;
+          const elapsedSec = startedAt
+            ? Math.max(1, Math.round((Date.now() - startedAt) / 1000))
+            : undefined;
+          const item: CompletedDownloadItem = {
+            id: String(d.id || Date.now()),
+            filePath: String(d.filePath),
+            fileName:
+              d.fileName ||
+              matchedJob?.fileName ||
+              matchedJob?.title ||
+              String(d.filePath).split(/[\\/]/).pop() ||
+              'Dosya',
+            size: Number(d.size || matchedJob?.size || 0),
+            url: matchedJob?.url,
+            thumbnail: matchedJob?.thumbnail,
+            elapsedSec,
+            completedAt: Date.now(),
+          };
           window.api
             ?.getConfig?.()
             .then((c: any) => {
-              if (c?.completionDialog !== false) setCompletedInfo(d);
+              if (c?.completionDialog !== false) {
+                setCompletedItems(prev =>
+                  [item, ...prev.filter(x => x.id !== item.id)].slice(0, 10)
+                );
+              }
             })
-            .catch(() => setCompletedInfo(d));
+            .catch(() => {
+              setCompletedItems(prev => [item, ...prev.filter(x => x.id !== item.id)].slice(0, 10));
+            });
         }
       }),
     ];
@@ -176,7 +224,7 @@ export default function App() {
           searchInputRef.current?.select();
         }, 20);
       } else if (e.key === 'Escape') {
-        if (completedInfo) setCompletedInfo(null);
+        if (completedItems.length > 0) setCompletedItems([]);
         else if (isExtModalOpen) setIsExtModalOpen(false);
         else if (clipboardDetectedUrl) setClipboardDetectedUrl(null);
         else if (sidebarOpen) setSidebarOpen(false);
@@ -184,7 +232,13 @@ export default function App() {
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [completedInfo, isExtModalOpen, clipboardDetectedUrl, setClipboardDetectedUrl, sidebarOpen]);
+  }, [
+    completedItems.length,
+    isExtModalOpen,
+    clipboardDetectedUrl,
+    setClipboardDetectedUrl,
+    sidebarOpen,
+  ]);
 
   const getPageTitle = () => {
     if (tab === 'sniff') return t('autoSniffer');
@@ -1195,6 +1249,71 @@ export default function App() {
           </div>
         )}
 
+        {/* Tarayıcı Eklentisi Hızlı Kurulum Şeridi (Bağlı değilse & kapatılmadıysa) */}
+        {!extConnected && !extBannerDismissed && (
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              padding: '8px 16px',
+              background: 'color-mix(in srgb, var(--accent-solid) 10%, var(--panel-2))',
+              borderBottom: '1px solid var(--border)',
+              fontSize: 12,
+              flexShrink: 0,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+              <Puzzle size={15} color="var(--accent-solid)" />
+              <span style={{ fontWeight: 700, color: 'var(--text-bright)' }}>
+                Tarayıcına VoltGet ekle — videoları ve dosyaları 1 tıkla yakala
+              </span>
+              <span className="hide-md-label" style={{ fontSize: 11, color: 'var(--muted)' }}>
+                (Otomatik eşleştirme hazır, anahtar kopyalama gerekmez)
+              </span>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+              <button
+                type="button"
+                onClick={() => setIsExtModalOpen(true)}
+                className="brand-gradient"
+                style={{
+                  color: '#fff',
+                  border: 0,
+                  padding: '5px 12px',
+                  borderRadius: 8,
+                  fontSize: 11,
+                  fontWeight: 800,
+                  cursor: 'pointer',
+                }}
+              >
+                Tarayıcıya Ekle
+              </button>
+              <button
+                type="button"
+                title="Bir daha gösterme"
+                onClick={() => {
+                  setExtBannerDismissed(true);
+                  try {
+                    localStorage.setItem('voltget_ext_banner_dismissed', '1');
+                  } catch {}
+                }}
+                style={{
+                  background: 'transparent',
+                  border: 0,
+                  color: 'var(--muted)',
+                  cursor: 'pointer',
+                  display: 'flex',
+                  padding: 4,
+                }}
+              >
+                <X size={14} />
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* ANA İÇERİK ALANI */}
         <div style={{ flex: 1, overflow: 'hidden', display: 'flex', background: 'var(--bg)' }}>
           {tab === 'downloads' && (
@@ -1420,136 +1539,12 @@ export default function App() {
         </div>
       )}
 
-      {/* İndirme Tamamlandı Bildirimi */}
-      {completedInfo && (
-        <div
-          onClick={() => setCompletedInfo(null)}
-          style={{
-            position: 'fixed',
-            inset: 0,
-            zIndex: 999999,
-            background: 'rgba(0,0,0,0.65)',
-            backdropFilter: 'blur(4px)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-          }}
-        >
-          <div
-            onClick={e => e.stopPropagation()}
-            style={{
-              background: 'var(--panel)',
-              border: '1px solid var(--border-2)',
-              borderRadius: 14,
-              width: 'min(420px, calc(100vw - 32px))',
-              boxShadow: '0 25px 60px rgba(0,0,0,0.8)',
-              overflow: 'hidden',
-            }}
-          >
-            <div
-              style={{
-                background: 'var(--panel-2)',
-                padding: '12px 16px',
-                borderBottom: '1px solid var(--border)',
-                fontWeight: 800,
-                fontSize: 13,
-                color: '#22c55e',
-                display: 'flex',
-                alignItems: 'center',
-                gap: 8,
-              }}
-            >
-              <CheckCircle2 size={16} color="#22c55e" />
-              <span>{t('downloadDoneTitle')}</span>
-            </div>
-            <div style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 12 }}>
-              <div style={{ fontSize: 13, fontWeight: 700, wordBreak: 'break-all' }}>
-                {completedInfo.fileName || completedInfo.title}
-              </div>
-              {completedInfo.size > 0 && (
-                <div style={{ fontSize: 11, color: 'var(--muted)' }} className="tech-mono">
-                  {formatBytes(completedInfo.size)}
-                </div>
-              )}
-              <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (completedInfo.filePath) window.api?.openFile?.(completedInfo.filePath);
-                    setCompletedInfo(null);
-                  }}
-                  style={{
-                    flex: 1,
-                    padding: '8px 12px',
-                    borderRadius: 8,
-                    fontSize: 12,
-                    fontWeight: 700,
-                    border: 0,
-                    background: 'var(--accent-solid)',
-                    color: '#fff',
-                  }}
-                >
-                  {t('openFile')}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (completedInfo.filePath) window.api?.showInFolder?.(completedInfo.filePath);
-                    setCompletedInfo(null);
-                  }}
-                  style={{
-                    flex: 1,
-                    padding: '8px 12px',
-                    borderRadius: 8,
-                    fontSize: 12,
-                    fontWeight: 700,
-                    border: '1px solid var(--border)',
-                    background: 'var(--panel-2)',
-                    color: 'var(--text)',
-                  }}
-                >
-                  {t('showInFolder')}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setCompletedInfo(null)}
-                  style={{
-                    padding: '8px 14px',
-                    borderRadius: 8,
-                    border: '1px solid var(--border)',
-                    background: 'transparent',
-                    color: 'var(--muted)',
-                    fontSize: 12,
-                  }}
-                >
-                  {t('close')}
-                </button>
-              </div>
-              <label
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 8,
-                  fontSize: 11.5,
-                  color: 'var(--muted)',
-                  cursor: 'pointer',
-                  marginTop: 2,
-                }}
-              >
-                <input
-                  type="checkbox"
-                  onChange={e => {
-                    if (e.target.checked) {
-                      window.api?.setConfig?.({ completionDialog: false })?.catch?.(() => {});
-                    }
-                  }}
-                />
-                <span>{t('dontShowAgain')}</span>
-              </label>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* Zengin İndirme Tamamlandı Diyaloğu */}
+      <CompletionDialog
+        items={completedItems}
+        onCloseAll={() => setCompletedItems([])}
+        onDismissCurrent={id => setCompletedItems(prev => prev.filter(x => x.id !== id))}
+      />
     </div>
   );
 }

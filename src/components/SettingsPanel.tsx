@@ -783,6 +783,23 @@ export default function SettingsPanel() {
         >
           <input
             type="checkbox"
+            checked={cfg.showProgressDialog !== false}
+            onChange={e => saveCfg({ showProgressDialog: e.target.checked })}
+          />{' '}
+          Tarayıcı indirmelerinde canlı ilerleme penceresini göster (ana pencereyi öne getirme)
+        </label>
+        <label
+          style={{
+            display: 'flex',
+            gap: 8,
+            alignItems: 'center',
+            marginTop: 10,
+            fontSize: 12,
+            cursor: 'pointer',
+          }}
+        >
+          <input
+            type="checkbox"
             checked={cfg.completionDialog !== false}
             onChange={e => saveCfg({ completionDialog: e.target.checked })}
           />{' '}

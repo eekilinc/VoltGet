@@ -89,8 +89,8 @@ const api: DesktopApi = {
   exportExtensionZip: (browser?: string) => ipcRenderer.invoke('export-extension-zip', browser),
   getExtensionPath: (browser?: string) => ipcRenderer.invoke('get-extension-path', browser),
   detectInstalledBrowsers: () => ipcRenderer.invoke('detect-installed-browsers'),
-  launchBrowserExtensions: (browserId?: string) =>
-    ipcRenderer.invoke('launch-browser-extensions', browserId),
+  launchBrowserExtensions: (browserId?: string, opts?: { openFolder?: boolean }) =>
+    ipcRenderer.invoke('launch-browser-extensions', browserId, opts),
   registerNativeHost: (payload?: { chromiumExtensionIds?: string[] }) =>
     ipcRenderer.invoke('register-native-host', payload),
   getNativeHostStatus: () => ipcRenderer.invoke('get-native-host-status'),

@@ -2,10 +2,15 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import ReactDOM from 'react-dom/client';
 import { useEventCallback } from './hooks/useEventCallback';
 import './index.css';
+import { applyTheme, type AccentColor, type ThemeMode } from './theme';
 import { dragRegion, noDragRegion } from './utils/electron-css';
 import { normalizeToMasterPlaylist } from './utils/playlist';
+import { formatBytes } from './utils/speed';
 
 export type SiteProfile = 'hls' | 'youtube' | 'social' | 'file' | 'audio';
+type DialogPhase = 'setup' | 'progress' | 'done';
+
+const ARCHIVE_RE = /\.(zip|rar|7z|tar|gz|tgz|bz2|xz)$/i;
 
 function extractDomain(u: string): string {
   try {
@@ -16,10 +21,17 @@ function extractDomain(u: string): string {
   }
 }
 
+function formatDurationSec(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+  return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+}
+
 function detectSiteProfile(url: string, pageUrl?: string, filename?: string): SiteProfile {
   const combined = `${url || ''} ${pageUrl || ''} ${filename || ''}`.toLowerCase();
-
-  // 1. Doğrudan dosya indirmeleri (Arşiv, Kurulum, Belge)
   if (
     /\.(zip|rar|7z|gz|tar|iso|exe|msi|apk|dmg|pdf|doc|docx|xls|xlsx|ppt|pptx|epub|torrent)($|\?)/i.test(
       combined
@@ -27,8 +39,6 @@ function detectSiteProfile(url: string, pageUrl?: string, filename?: string): Si
   ) {
     return 'file';
   }
-
-  // 2. Müzik & Ses siteleri veya doğrudan ses linkleri
   if (
     /\.(mp3|wav|flac|m4a|aac|ogg)($|\?)/i.test(combined) ||
     combined.includes('soundcloud.com') ||
@@ -37,13 +47,9 @@ function detectSiteProfile(url: string, pageUrl?: string, filename?: string): Si
   ) {
     return 'audio';
   }
-
-  // 3. YouTube platformu
   if (/youtube\.com|youtu\.be/i.test(combined)) {
     return 'youtube';
   }
-
-  // 4. Sosyal medya platformları
   if (
     /tiktok\.com|twitter\.com|x\.com|instagram\.com|facebook\.com|reddit\.com|vimeo\.com|dailymotion\.com|twitch\.tv/i.test(
       combined
@@ -51,25 +57,6 @@ function detectSiteProfile(url: string, pageUrl?: string, filename?: string): Si
   ) {
     return 'social';
   }
-
-  // 5. Dizi, Film ve HLS Master Akışları (Ddizi, HD Film Cehennemi, Dizibox vb.)
-  if (
-    combined.includes('.m3u8') ||
-    combined.includes('master.txt') ||
-    combined.includes('/hls/') ||
-    combined.includes('cdnimages') ||
-    combined.includes('playmix') ||
-    combined.includes('molystream') ||
-    combined.includes('ddizi') ||
-    combined.includes('hdfilmcehennemi') ||
-    combined.includes('dizibox') ||
-    combined.includes('yabancidizi') ||
-    combined.includes('sinefy') ||
-    combined.includes('sezonlukdizi')
-  ) {
-    return 'hls';
-  }
-
   return 'hls';
 }
 
@@ -112,9 +99,9 @@ function extractCleanTitle(d: any): string {
 }
 
 function DialogApp() {
+  const [phase, setPhase] = useState<DialogPhase>('setup');
   const [data, setData] = useState<any>(null);
   const [siteProfile, setSiteProfile] = useState<SiteProfile>('hls');
-  const [_formats, setFormats] = useState<any[]>([]);
   const [videoFormats, setVideoFormats] = useState<any[]>([]);
   const [availableHeights, setAvailableHeights] = useState<number[]>([]);
   const [loading, setLoading] = useState<boolean>(false);
@@ -126,7 +113,10 @@ function DialogApp() {
   const [starting, setStarting] = useState<boolean>(false);
   const startingRef = useRef(false);
   const [speedLimitKB, setSpeedLimitKB] = useState<number>(0);
-  // Paket 2: Gelişmiş video indirme seçenekleri
+  const [trackInDialog, setTrackInDialog] = useState<boolean>(true);
+  const [copiedUrl, setCopiedUrl] = useState<boolean>(false);
+
+  // Gelişmiş video seçenekleri
   const [showVideoExtras, setShowVideoExtras] = useState<boolean>(false);
   const [clipStart, setClipStart] = useState<string>('');
   const [clipEnd, setClipEnd] = useState<string>('');
@@ -141,9 +131,189 @@ function DialogApp() {
   >([]);
   const [audioLanguages, setAudioLanguages] = useState<Array<{ lang: string; label: string }>>([]);
 
-  // Gelen veriyi işle ve site profiline göre analiz başlat
+  // Canlı ilerleme ve tamamlandı durumu
+  const [activeJobId, setActiveJobId] = useState<string | null>(null);
+  const activeJobIdRef = useRef<string | null>(null);
+  const [activeJobOpts, setActiveJobOpts] = useState<any>(null);
+  const [progressState, setProgressState] = useState<{
+    percent: number;
+    speed: string;
+    eta: string;
+    total: string;
+    status: 'downloading' | 'paused' | 'queued' | 'error';
+    log: string;
+    error: string;
+  }>({
+    percent: 0,
+    speed: '',
+    eta: '',
+    total: '',
+    status: 'downloading',
+    log: 'Bağlantı kuruluyor...',
+    error: '',
+  });
+  const startedAtRef = useRef<number>(0);
+  const [elapsedSec, setElapsedSec] = useState<number>(0);
+
+  // Tamamlandı ekranı durumu
+  const [doneInfo, setDoneInfo] = useState<{
+    filePath: string;
+    fileName: string;
+    size: number;
+    elapsedSec: number;
+    avgSpeedBytesPerSec: number;
+  } | null>(null);
+  const [copiedPath, setCopiedPath] = useState(false);
+  const [hashState, setHashState] = useState<{ loading: boolean; value: string; error: string }>({
+    loading: false,
+    value: '',
+    error: '',
+  });
+  const [extractState, setExtractState] = useState<{
+    loading: boolean;
+    message: string;
+    ok?: boolean;
+  }>({ loading: false, message: '' });
+
+  // Tema senkronizasyonu
+  useEffect(() => {
+    window.api
+      ?.getConfig?.()
+      .then((cfg: any) => {
+        if (cfg) {
+          applyTheme(
+            (cfg.theme as ThemeMode) || 'dark',
+            (cfg.accentColor as AccentColor) || 'blue'
+          );
+          if (typeof cfg.showProgressDialog === 'boolean') {
+            setTrackInDialog(cfg.showProgressDialog);
+          }
+        }
+      })
+      .catch(() => {
+        applyTheme('dark', 'blue');
+      });
+
+    const offCfg = window.api?.onConfigChanged?.((cfg: any) => {
+      if (cfg) {
+        applyTheme((cfg.theme as ThemeMode) || 'dark', (cfg.accentColor as AccentColor) || 'blue');
+      }
+    });
+    return () => {
+      if (typeof offCfg === 'function') offCfg();
+    };
+  }, []);
+
+  // Canlı geçen süre sayacı (progress fazında)
+  useEffect(() => {
+    if (phase !== 'progress' || progressState.status !== 'downloading') return;
+    const iv = setInterval(() => {
+      if (startedAtRef.current > 0) {
+        setElapsedSec(Math.max(1, Math.floor((Date.now() - startedAtRef.current) / 1000)));
+      }
+    }, 1000);
+    return () => clearInterval(iv);
+  }, [phase, progressState.status]);
+
+  // Canlı indirme olaylarını dinle
+  useEffect(() => {
+    if (!window.api) return;
+    const cleanups = [
+      window.api.onProgress?.(p => {
+        if (!activeJobIdRef.current || p.id !== activeJobIdRef.current) return;
+        setProgressState(prev => ({
+          ...prev,
+          status: 'downloading',
+          percent: Math.min(100, Math.max(0, Number(p.percent) || 0)),
+          speed: p.speed || prev.speed,
+          eta: p.eta || prev.eta,
+          total: p.total || prev.total,
+          log: p.raw || prev.log,
+          error: '',
+        }));
+      }),
+      window.api.onLog?.(l => {
+        if (!activeJobIdRef.current || l.id !== activeJobIdRef.current) return;
+        setProgressState(prev => ({ ...prev, log: l.text || prev.log }));
+      }),
+      window.api.onPaused?.(p => {
+        if (!activeJobIdRef.current || p.id !== activeJobIdRef.current) return;
+        setProgressState(prev => ({ ...prev, status: 'paused', speed: '—', eta: '—' }));
+      }),
+      window.api.onError?.(e => {
+        if (!activeJobIdRef.current || e.id !== activeJobIdRef.current) return;
+        setProgressState(prev => ({
+          ...prev,
+          status: 'error',
+          error: e.error || 'İndirme sırasında hata oluştu',
+        }));
+      }),
+      window.api.onCanceled?.(c => {
+        if (!activeJobIdRef.current || c.id !== activeJobIdRef.current) return;
+        activeJobIdRef.current = null;
+        setActiveJobId(null);
+        window.api?.closeDialog?.();
+      }),
+      window.api.onDone?.(d => {
+        if (!activeJobIdRef.current || d.id !== activeJobIdRef.current) return;
+        if (d.code === 0) {
+          const secs = Math.max(
+            1,
+            startedAtRef.current ? Math.round((Date.now() - startedAtRef.current) / 1000) : 1
+          );
+          const size = Number(d.size || 0);
+          const filePath = d.filePath || d.outDir || '';
+          const fileName =
+            d.fileName || (filePath ? filePath.split(/[\\/]/).pop() : '') || customTitle || 'Dosya';
+          setDoneInfo({
+            filePath,
+            fileName,
+            size,
+            elapsedSec: secs,
+            avgSpeedBytesPerSec: size > 0 ? Math.round(size / secs) : 0,
+          });
+          setPhase('done');
+        } else {
+          setProgressState(prev => ({
+            ...prev,
+            status: 'error',
+            error: prev.error || `İndirme tamamlanamadı (kod ${d.code})`,
+          }));
+        }
+      }),
+    ];
+    return () => {
+      cleanups.forEach(fn => {
+        if (typeof fn === 'function') fn();
+      });
+    };
+  }, [customTitle]);
+
+  const processParsedFormats = (allFormats: any[], vFormats?: any[]) => {
+    const validVideo = (
+      vFormats || allFormats.filter((f: any) => !f.isAudioOnly && f.height)
+    ).filter((f: any) => f.height && f.height > 0);
+    setVideoFormats(validVideo);
+    const heights = Array.from(new Set(validVideo.map((f: any) => f.height as number))).sort(
+      (a: number, b: number) => b - a
+    );
+    setAvailableHeights(heights);
+    if (validVideo.length > 0) setSelectedFormat(validVideo[0].id);
+    else setSelectedFormat('best');
+  };
+
   const applyData = (d: any) => {
     if (!d) return;
+    // Yeni bir indirme talebi geldiyse kurulum fazına dön
+    setPhase('setup');
+    setActiveJobId(null);
+    activeJobIdRef.current = null;
+    setDoneInfo(null);
+    setHashState({ loading: false, value: '', error: '' });
+    setExtractState({ loading: false, message: '' });
+    startingRef.current = false;
+    setStarting(false);
+
     const rawUrl = normalizeToMasterPlaylist(d.url || '');
     const pageUrl = d.pageUrl || rawUrl;
     const profile = detectSiteProfile(rawUrl, pageUrl, d.filename);
@@ -151,7 +321,6 @@ function DialogApp() {
 
     const isVideoSite = profile === 'youtube' || profile === 'social';
     const targetUrl = isVideoSite && !d.resolvedVideoUrl ? pageUrl : rawUrl;
-
     setData({ ...d, url: targetUrl, pageUrl, rawStreamUrl: rawUrl });
 
     if (d.clipStart) {
@@ -163,47 +332,26 @@ function DialogApp() {
     }
     setSubtitlesList(Array.isArray(d.subtitles) ? d.subtitles : []);
     setAudioLanguages(Array.isArray(d.audioLanguages) ? d.audioLanguages : []);
-
-    if (d.asAudio || profile === 'audio') {
-      setIsAudioMode(true);
-    }
+    setIsAudioMode(!!(d.asAudio || profile === 'audio'));
 
     const cleanTitle = extractCleanTitle(d);
     setCustomTitle(cleanTitle);
 
-    // Profil bazlı format hazırlığı
-    if (profile === 'file') {
-      setFormats([]);
+    if (profile === 'file' || profile === 'audio') {
       setVideoFormats([]);
       setAvailableHeights([]);
       setLoading(false);
     } else if (profile === 'hls') {
-      // Dizi & Film akışları: Sadece gerçekte indirilebilecek 2 temel format sunulur
-      const hlsFormats = [
-        {
-          id: 'best',
-          resolution: '🎬 Tam Film / Dizi Videosu',
-          ext: 'mp4',
-          note: 'Orijinal Video (En Yüksek Çözünürlük)',
-        },
-        {
-          id: 'bestaudio/best',
-          resolution: '🎵 Sadece Ses Parçası',
-          ext: 'mp3',
-          note: 'MP3 Ses Kaydı',
-        },
-      ];
-      setFormats(hlsFormats);
-      setVideoFormats([hlsFormats[0]]);
+      setVideoFormats([
+        { id: 'best', resolution: 'Tam Film / Dizi Videosu', ext: 'mp4', note: 'Orijinal Kalite' },
+      ]);
       setAvailableHeights([]);
       setSelectedFormat('best');
       setLoading(false);
     } else if (profile === 'youtube' || profile === 'social') {
-      // YouTube veya Sosyal Medya: Eğer formats zaten geldiyse doğrudan kullan, yoksa arka planda analiz et
       if (d.formats && Array.isArray(d.formats) && d.formats.length > 0) {
         processParsedFormats(d.formats, d.videoFormats);
       } else {
-        // Arka planda gerçek mevcut çözünürlükleri tara
         setLoading(true);
         window.api
           ?.analyzeUrl?.(targetUrl)
@@ -224,36 +372,9 @@ function DialogApp() {
               }
             }
           })
-          .catch((err: any) => {
-            console.warn('[VoltGet Dialog] analyzeUrl fallback:', err);
-          })
-          .finally(() => {
-            setLoading(false);
-          });
+          .catch(() => {})
+          .finally(() => setLoading(false));
       }
-    }
-  };
-
-  // Formatları ayıkla ve SADECE mevcut çözünürlükleri listele
-  const processParsedFormats = (allFormats: any[], vFormats?: any[]) => {
-    setFormats(allFormats);
-    const validVideo = (
-      vFormats || allFormats.filter((f: any) => !f.isAudioOnly && f.height)
-    ).filter((f: any) => f.height && f.height > 0);
-
-    setVideoFormats(validVideo);
-
-    // Sadece bu videoda GERÇEKTEN var olan yükseklikleri al (Büyükten küçüğe tekil liste)
-    const heights = Array.from(new Set(validVideo.map((f: any) => f.height as number))).sort(
-      (a: number, b: number) => b - a
-    );
-    setAvailableHeights(heights);
-
-    // En iyi video formatını varsayılan olarak seç
-    if (validVideo.length > 0) {
-      setSelectedFormat(validVideo[0].id);
-    } else {
-      setSelectedFormat('best');
     }
   };
 
@@ -268,7 +389,7 @@ function DialogApp() {
   };
 
   const handleStart = async (action: 'download' | 'queue') => {
-    if (startingRef.current || !data) return;
+    if (startingRef.current || !data || phase !== 'setup') return;
     startingRef.current = true;
     setStarting(true);
 
@@ -280,6 +401,7 @@ function DialogApp() {
       const finalTitle = customTitle.trim() || data.title || data.filename || 'Dosya';
       const cookie = data.cookie || '';
       const formatToUse = isAudioMode ? 'bestaudio/best' : selectedFormat;
+      const shouldStayOpen = action === 'download' && trackInDialog;
 
       const downloadOpts: any = {
         url: targetUrl,
@@ -305,99 +427,108 @@ function DialogApp() {
         embedThumbnail: embedThumbnail || undefined,
         allowPlaylist: !!data.allowPlaylist || undefined,
         isLive: !!data.isLive || undefined,
+        keepDialogOpen: shouldStayOpen,
       };
 
+      let result: any;
       if (action === 'queue') {
-        if (window.api?.queueDownload) {
-          await window.api.queueDownload(downloadOpts);
-        } else {
-          await window.api.startDownload(downloadOpts);
-        }
+        result = window.api?.queueDownload
+          ? await window.api.queueDownload(downloadOpts)
+          : await window.api.startDownload(downloadOpts);
+      } else if (siteProfile === 'file') {
+        result = await window.api.httpDownload({
+          url: rawUrl,
+          outDir,
+          filename: finalTitle,
+          cookie,
+          speedLimitKB: speedLimitKB > 0 ? speedLimitKB : undefined,
+          keepDialogOpen: shouldStayOpen,
+        });
       } else {
-        if (siteProfile === 'file') {
-          await window.api.httpDownload({
-            url: rawUrl,
-            outDir,
-            filename: finalTitle,
-            cookie,
-            speedLimitKB: speedLimitKB > 0 ? speedLimitKB : undefined,
-          });
-        } else {
-          await window.api.startDownload(downloadOpts);
-        }
+        result = await window.api.startDownload(downloadOpts);
+      }
+
+      if (shouldStayOpen && result?.id) {
+        activeJobIdRef.current = result.id;
+        setActiveJobId(result.id);
+        setActiveJobOpts(downloadOpts);
+        startedAtRef.current = Date.now();
+        setElapsedSec(0);
+        setProgressState({
+          percent: 0,
+          speed: '',
+          eta: '',
+          total: '',
+          status: result.queued ? 'queued' : 'downloading',
+          log: result.queued ? 'Kuyrukta bekliyor...' : 'İndirme başlatılıyor...',
+          error: '',
+        });
+        setPhase('progress');
+        startingRef.current = false;
+        setStarting(false);
+        return;
       }
 
       setTimeout(() => {
-        if (window.api?.closeDialog) {
-          window.api.closeDialog();
-        } else {
-          window.close();
-        }
-      }, 300);
+        if (window.api?.closeDialog) window.api.closeDialog();
+        else window.close();
+      }, 220);
     } catch (err: any) {
-      console.error('Download start error:', err);
       startingRef.current = false;
       setStarting(false);
-      alert('İndirme başlatılamadı: ' + (err?.message || err));
+      setProgressState(prev => ({ ...prev, error: String(err?.message || err) }));
     }
   };
 
-  const domain = useMemo(() => {
-    return extractDomain(data?.pageUrl || data?.url || '');
-  }, [data]);
+  const domain = useMemo(() => extractDomain(data?.pageUrl || data?.url || ''), [data]);
 
-  // Site profiline göre UI rozet ve renkleri
   const profileMeta = useMemo(() => {
     switch (siteProfile) {
       case 'hls':
         return {
-          badge: '🎬 Dizi & Film Yayını (HLS Master Akışı)',
-          badgeColor: '#a855f7',
-          badgeBg: 'rgba(168, 85, 247, 0.15)',
-          ext: isAudioMode ? '.mp3' : '.mp4',
-          desc: 'Orijinal akıştan video ve ses birleştirilerek tam MP4 formatında kaydedilir.',
+          badge: '🎬 Film / Dizi Akışı (HLS)',
+          color: '#a855f7',
+          bg: 'rgba(168, 85, 247, 0.14)',
+          ext: isAudioMode ? '.mp3' : `.${container}`,
         };
       case 'youtube':
         return {
-          badge: '▶️ YouTube Videosu',
-          badgeColor: '#ef4444',
-          badgeBg: 'rgba(239, 68, 68, 0.15)',
-          ext: isAudioMode ? '.mp3' : '.mp4',
-          desc: 'YouTube video ve ses kanalları seçilen çözünürlükte birleştirilir.',
+          badge: '▶️ YouTube',
+          color: '#ef4444',
+          bg: 'rgba(239, 68, 68, 0.14)',
+          ext: isAudioMode ? '.mp3' : `.${container}`,
         };
       case 'social':
         return {
-          badge: '📱 Sosyal Medya Medyası',
-          badgeColor: '#0ea5e9',
-          badgeBg: 'rgba(14, 165, 233, 0.15)',
-          ext: isAudioMode ? '.mp3' : '.mp4',
-          desc: 'Platformdaki orijinal yüksek kaliteli medya dosyası indirilir.',
+          badge: '📱 Sosyal Medya',
+          color: '#0ea5e9',
+          bg: 'rgba(14, 165, 233, 0.14)',
+          ext: isAudioMode ? '.mp3' : `.${container}`,
         };
-      case 'file':
+      case 'file': {
+        const rawExt = data?.url
+          ? data.url.split('/').pop()?.split('?')[0]?.split('.').pop() || 'bin'
+          : 'bin';
         return {
-          badge: '📦 Doğrudan Dosya İndirme',
-          badgeColor: '#10b981',
-          badgeBg: 'rgba(16, 185, 129, 0.15)',
-          ext:
-            '.' +
-            (data?.url
-              ? data.url.split('/').pop()?.split('?')[0]?.split('.').pop() || 'bin'
-              : 'bin'),
-          desc: '8 kanallı çok parçalı HTTP hızlandırıcı motor ile doğrudan indirilir.',
+          badge: '📦 Doğrudan Dosya',
+          color: '#10b981',
+          bg: 'rgba(16, 185, 129, 0.14)',
+          ext: rawExt.length <= 8 ? `.${rawExt}` : '.bin',
         };
+      }
       case 'audio':
         return {
-          badge: '🎵 Müzik & Ses Yayını',
-          badgeColor: '#f59e0b',
-          badgeBg: 'rgba(245, 158, 11, 0.15)',
+          badge: '🎵 Ses / Müzik',
+          color: '#f59e0b',
+          bg: 'rgba(245, 158, 11, 0.14)',
           ext: '.mp3',
-          desc: 'Orijinal ses yayını MP3 formatında yüksek ses kalitesiyle kaydedilir.',
         };
     }
-  }, [siteProfile, isAudioMode, data]);
+  }, [siteProfile, isAudioMode, container, data]);
 
   const applyDataEvent = useEventCallback(applyData);
   const handleStartEvent = useEventCallback(handleStart);
+
   useEffect(() => {
     window.api?.getDefaultDir?.().then((dir: string) => {
       if (dir) {
@@ -407,71 +538,110 @@ function DialogApp() {
         });
       }
     });
-
     window.api?.getDownloadDialogData?.().then((d: any) => {
       if (d) applyDataEvent(d);
     });
-
     const cleanup = window.api?.onShowDownloadDialog?.((d: any) => {
       if (d) applyDataEvent(d);
     });
-
-    const timer = setTimeout(() => {
-      setLoading(false);
-    }, 6000);
+    const timer = setTimeout(() => setLoading(false), 6000);
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (window.api?.closeDialog) {
-          window.api.closeDialog();
+        if (phase === 'progress') {
+          // İndirme arka planda devam ederken pencereyi kapat
+          window.api?.closeDialog?.();
         } else {
-          window.close();
+          window.api?.closeDialog?.();
         }
       } else if (
         e.key === 'Enter' &&
         !e.shiftKey &&
+        phase === 'setup' &&
         (e.target as HTMLElement).tagName !== 'TEXTAREA'
       ) {
         handleStartEvent('download');
       }
     };
     window.addEventListener('keydown', handleKeyDown);
-
     return () => {
       clearTimeout(timer);
       window.removeEventListener('keydown', handleKeyDown);
       if (typeof cleanup === 'function') cleanup();
     };
-  }, [applyDataEvent, handleStartEvent]);
+  }, [applyDataEvent, handleStartEvent, phase]);
+
+  const handleComputeDoneHash = async () => {
+    if (!doneInfo?.filePath || hashState.loading) return;
+    setHashState({ loading: true, value: '', error: '' });
+    try {
+      const res = window.api?.verifyChecksum
+        ? await window.api.verifyChecksum({
+            filePath: doneInfo.filePath,
+            expected: '',
+            algorithm: 'sha256',
+          })
+        : await window.api?.computeFileHash?.(doneInfo.filePath, 'sha256');
+      const val = (res as any)?.actual || (res as any)?.hash || '';
+      if (val) setHashState({ loading: false, value: val, error: '' });
+      else
+        setHashState({ loading: false, value: '', error: (res as any)?.error || 'Hesaplanamadı' });
+    } catch (e: any) {
+      setHashState({ loading: false, value: '', error: String(e?.message || e) });
+    }
+  };
+
+  const handleExtractDoneArchive = async () => {
+    if (!doneInfo?.filePath || extractState.loading) return;
+    setExtractState({ loading: true, message: 'Arşiv çıkarılıyor...' });
+    try {
+      const res = await window.api?.extractArchive?.({ archivePath: doneInfo.filePath });
+      if (res?.ok) {
+        setExtractState({
+          loading: false,
+          ok: true,
+          message: `Arşiv çıkarıldı: ${res.extractedDir || ''}`,
+        });
+      } else {
+        setExtractState({
+          loading: false,
+          ok: false,
+          message: res?.error || 'Arşiv çıkarılamadı',
+        });
+      }
+    } catch (e: any) {
+      setExtractState({ loading: false, ok: false, message: String(e?.message || e) });
+    }
+  };
+
+  const isDoneArchive = !!(doneInfo?.filePath && ARCHIVE_RE.test(doneInfo.filePath));
+  const displayUrl = data?.pageUrl || data?.url || '';
 
   return (
     <div
       style={{
-        background: 'linear-gradient(180deg, #0b1120 0%, #070b14 100%)',
-        color: '#f8fafc',
-        padding: '16px 20px',
-        borderRadius: 16,
-        border: '1px solid rgba(59, 130, 246, 0.4)',
-        boxShadow:
-          '0 24px 60px rgba(0, 0, 0, 0.95), 0 0 0 1px rgba(255, 255, 255, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.1)',
+        background: 'var(--bg)',
+        color: 'var(--text)',
         height: '100vh',
-        overflowY: 'auto',
-        boxSizing: 'border-box',
         display: 'flex',
         flexDirection: 'column',
-        gap: 12,
+        border: '1px solid color-mix(in srgb, var(--accent-solid) 35%, var(--border))',
+        borderRadius: 14,
+        overflow: 'hidden',
+        boxSizing: 'border-box',
         userSelect: 'none',
-        fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
       }}
     >
-      {/* Üst Başlık Çubuğu */}
+      {/* ÜST BAŞLIK ÇUBUĞU (Sürüklenebilir) */}
       <div
         style={{
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
-          borderBottom: '1px solid rgba(255, 255, 255, 0.08)',
-          paddingBottom: 10,
+          padding: '11px 16px',
+          background: 'var(--panel-2)',
+          borderBottom: '1px solid var(--border)',
+          flexShrink: 0,
           ...dragRegion,
         }}
       >
@@ -481,56 +651,56 @@ function DialogApp() {
               width: 28,
               height: 28,
               borderRadius: 8,
-              background: 'linear-gradient(135deg, #2563eb 0%, #3b82f6 100%)',
+              background:
+                phase === 'done'
+                  ? 'linear-gradient(135deg, #16a34a, #22c55e)'
+                  : 'linear-gradient(135deg, var(--accent-from), var(--accent-to))',
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
-              boxShadow: '0 4px 12px rgba(37, 99, 235, 0.4)',
+              color: '#fff',
+              fontSize: 14,
+              fontWeight: 900,
+              boxShadow: '0 4px 12px color-mix(in srgb, var(--accent-solid) 35%, transparent)',
             }}
           >
-            <span style={{ fontSize: 14 }}>⚡</span>
+            {phase === 'done' ? '✓' : '⚡'}
           </div>
           <div>
             <div
               style={{
                 fontWeight: 900,
                 fontSize: 13,
-                color: '#f8fafc',
+                color: 'var(--text-bright)',
                 display: 'flex',
                 alignItems: 'center',
                 gap: 6,
-                letterSpacing: '0.04em',
               }}
             >
-              VOLTGET{' '}
-              <span
-                style={{
-                  fontSize: 10,
-                  padding: '1px 5px',
-                  borderRadius: 4,
-                  background: 'rgba(59, 130, 246, 0.25)',
-                  color: '#60a5fa',
-                  fontWeight: 800,
-                  border: '1px solid rgba(59, 130, 246, 0.4)',
-                }}
-              >
-                PRO
+              <span>
+                {phase === 'setup'
+                  ? 'VoltGet — Yeni İndirme'
+                  : phase === 'progress'
+                    ? `İndiriliyor • %${progressState.percent}`
+                    : 'İndirme Tamamlandı'}
               </span>
             </div>
-            <div style={{ fontSize: 10, color: '#94a3b8' }}>Akıllı İndirme İletişim Kutusu</div>
+            <div style={{ fontSize: 10, color: 'var(--muted)' }}>
+              {domain ? `Kaynak: ${domain}` : 'Akıllı İndirme Yöneticisi'}
+            </div>
           </div>
         </div>
 
-        {/* Pencere Kontrol Butonları */}
         <div style={{ display: 'flex', gap: 6, ...noDragRegion }}>
           <button
+            type="button"
             onClick={() => window.api?.minimizeDialog?.()}
             title="Simge Durumuna Küçült"
             style={{
-              background: 'rgba(255, 255, 255, 0.06)',
-              border: '1px solid rgba(255, 255, 255, 0.08)',
-              borderRadius: 6,
-              color: '#94a3b8',
+              background: 'var(--panel)',
+              border: '1px solid var(--border)',
+              borderRadius: 7,
+              color: 'var(--muted)',
               cursor: 'pointer',
               width: 26,
               height: 26,
@@ -538,27 +708,19 @@ function DialogApp() {
               alignItems: 'center',
               justifyContent: 'center',
               fontSize: 12,
-              transition: 'all 0.15s',
-            }}
-            onMouseEnter={e => {
-              e.currentTarget.style.background = 'rgba(255, 255, 255, 0.12)';
-              e.currentTarget.style.color = '#fff';
-            }}
-            onMouseLeave={e => {
-              e.currentTarget.style.background = 'rgba(255, 255, 255, 0.06)';
-              e.currentTarget.style.color = '#94a3b8';
             }}
           >
             —
           </button>
           <button
+            type="button"
             onClick={() => window.api?.closeDialog?.() || window.close()}
-            title="Kapat (Esc)"
+            title={phase === 'progress' ? 'Arka Plana Al (İndirme Devam Eder)' : 'Kapat (Esc)'}
             style={{
-              background: 'rgba(255, 255, 255, 0.06)',
-              border: '1px solid rgba(255, 255, 255, 0.08)',
-              borderRadius: 6,
-              color: '#94a3b8',
+              background: 'var(--panel)',
+              border: '1px solid var(--border)',
+              borderRadius: 7,
+              color: 'var(--muted)',
               cursor: 'pointer',
               width: 26,
               height: 26,
@@ -566,15 +728,6 @@ function DialogApp() {
               alignItems: 'center',
               justifyContent: 'center',
               fontSize: 13,
-              transition: 'all 0.15s',
-            }}
-            onMouseEnter={e => {
-              e.currentTarget.style.background = 'rgba(239, 68, 68, 0.25)';
-              e.currentTarget.style.color = '#ef4444';
-            }}
-            onMouseLeave={e => {
-              e.currentTarget.style.background = 'rgba(255, 255, 255, 0.06)';
-              e.currentTarget.style.color = '#94a3b8';
             }}
           >
             ✕
@@ -582,944 +735,1616 @@ function DialogApp() {
         </div>
       </div>
 
-      {/* Siteye Özel Başlık & Bilgi Kartı */}
-      <div
-        style={{
-          background: 'rgba(15, 23, 42, 0.8)',
-          padding: '10px 12px',
-          borderRadius: 12,
-          border: '1px solid rgba(255, 255, 255, 0.08)',
-          display: 'flex',
-          gap: 12,
-          alignItems: 'center',
-          boxShadow: 'inset 0 1px 0 rgba(255, 255, 255, 0.05)',
-        }}
-      >
-        {data?.thumbnail ? (
-          <img
-            src={data.thumbnail}
-            alt="thumbnail"
-            style={{
-              width: 88,
-              height: 52,
-              objectFit: 'cover',
-              borderRadius: 8,
-              border: '1px solid rgba(255, 255, 255, 0.15)',
-              boxShadow: '0 4px 12px rgba(0, 0, 0, 0.6)',
-              flexShrink: 0,
-            }}
-          />
-        ) : (
-          <div
-            style={{
-              width: 48,
-              height: 48,
-              borderRadius: 10,
-              background: profileMeta.badgeBg,
-              border: `1px solid ${profileMeta.badgeColor}40`,
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              fontSize: 22,
-              flexShrink: 0,
-            }}
-          >
-            {profileMeta.badge.slice(0, 2)}
-          </div>
-        )}
-        <div style={{ flex: 1, minWidth: 0 }}>
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 6,
-              marginBottom: 4,
-              flexWrap: 'wrap',
-            }}
-          >
-            <span
-              style={{
-                fontSize: 10,
-                fontWeight: 800,
-                padding: '2px 7px',
-                borderRadius: 6,
-                background: profileMeta.badgeBg,
-                color: profileMeta.badgeColor,
-                border: `1px solid ${profileMeta.badgeColor}40`,
-                display: 'flex',
-                alignItems: 'center',
-                gap: 4,
-              }}
-            >
-              {profileMeta.badge}
-            </span>
-            {domain && (
-              <span
-                style={{
-                  fontSize: 10,
-                  color: '#94a3b8',
-                  background: 'rgba(255,255,255,0.06)',
-                  padding: '2px 6px',
-                  borderRadius: 6,
-                }}
-              >
-                🌐 {domain}
-              </span>
-            )}
-          </div>
-          <div
-            style={{
-              fontSize: 12,
-              fontWeight: 700,
-              color: '#f8fafc',
-              overflow: 'hidden',
-              textOverflow: 'ellipsis',
-              whiteSpace: 'nowrap',
-            }}
-            title={customTitle || data?.url}
-          >
-            {customTitle || data?.url || 'Bağlantı algılandı...'}
-          </div>
-        </div>
-      </div>
-
-      {/* Düzenlenebilir Dosya Adı Girişi */}
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-        <div
-          style={{
-            fontSize: 10,
-            fontWeight: 800,
-            color: '#94a3b8',
-            textTransform: 'uppercase',
-            letterSpacing: '0.05em',
-          }}
-        >
-          Dosya Adı:
-        </div>
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            background: 'rgba(15, 23, 42, 0.85)',
-            borderRadius: 8,
-            border: '1px solid rgba(59, 130, 246, 0.5)',
-            overflow: 'hidden',
-          }}
-        >
-          <input
-            type="text"
-            value={customTitle}
-            onChange={e => setCustomTitle(e.target.value)}
-            placeholder="Dosya adını girin..."
-            style={{
-              flex: 1,
-              background: 'transparent',
-              border: 0,
-              color: '#f8fafc',
-              fontSize: 12,
-              fontWeight: 600,
-              padding: '8px 10px',
-              outline: 'none',
-              width: '100%',
-            }}
-          />
-          <span
-            style={{
-              fontSize: 11,
-              fontWeight: 800,
-              color: '#60a5fa',
-              background: 'rgba(59, 130, 246, 0.15)',
-              padding: '8px 10px',
-              borderLeft: '1px solid rgba(255, 255, 255, 0.08)',
-            }}
-          >
-            {profileMeta.ext}
-          </span>
-        </div>
-        <div
-          style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 8 }}
-          title="Bu indirme için hız limiti (KB/sn, 0 = genel ayar)"
-        >
-          <span style={{ fontSize: 11, color: '#94a3b8' }}>🚦</span>
-          <input
-            type="number"
-            min={0}
-            value={speedLimitKB}
-            onChange={e => setSpeedLimitKB(Math.max(0, parseInt(e.target.value) || 0))}
-            placeholder="0"
-            style={{
-              width: 90,
-              background: 'rgba(15, 23, 42, 0.85)',
-              border: '1px solid rgba(59, 130, 246, 0.5)',
-              borderRadius: 8,
-              color: '#f8fafc',
-              fontSize: 12,
-              padding: '6px 8px',
-              outline: 'none',
-            }}
-          />
-          <span style={{ fontSize: 10, color: '#64748b' }}>KB/sn (0 = genel)</span>
-        </div>
-      </div>
-
-      {/* Kayıt Yeri ve Disk Alanı */}
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <span
-            style={{
-              fontSize: 10,
-              fontWeight: 800,
-              color: '#94a3b8',
-              textTransform: 'uppercase',
-              letterSpacing: '0.05em',
-            }}
-          >
-            Kayıt Klasörü:
-          </span>
-          {diskSpace?.free && (
-            <span style={{ fontSize: 10, color: '#10b981', fontWeight: 700 }}>
-              💾 Boş Alan: {diskSpace.free}
-            </span>
-          )}
-        </div>
-        <div style={{ display: 'flex', gap: 8 }}>
+      {/* ================== FAZ 1: KURULUM / BAŞLATMA EKRANI ================== */}
+      {phase === 'setup' && (
+        <>
           <div
             style={{
               flex: 1,
-              fontSize: 11,
-              background: 'rgba(15, 23, 42, 0.85)',
-              padding: '7px 10px',
-              borderRadius: 8,
-              border: '1px solid rgba(255, 255, 255, 0.08)',
-              color: '#38bdf8',
-              fontWeight: 600,
-              overflow: 'hidden',
-              textOverflow: 'ellipsis',
-              whiteSpace: 'nowrap',
+              overflowY: 'auto',
+              padding: '14px 16px',
               display: 'flex',
-              alignItems: 'center',
+              flexDirection: 'column',
+              gap: 12,
             }}
           >
-            📁 {outDir || 'Varsayılan İndirme Klasörü'}
-          </div>
-          <button
-            onClick={handleSelectFolder}
-            style={{
-              background: 'rgba(51, 65, 85, 0.8)',
-              border: '1px solid rgba(255, 255, 255, 0.12)',
-              borderRadius: 8,
-              color: '#e2e8f0',
-              padding: '0 12px',
-              fontSize: 11,
-              fontWeight: 700,
-              cursor: 'pointer',
-              whiteSpace: 'nowrap',
-              transition: 'background 0.15s',
-            }}
-            onMouseEnter={e => {
-              e.currentTarget.style.background = 'rgba(71, 85, 105, 0.9)';
-            }}
-            onMouseLeave={e => {
-              e.currentTarget.style.background = 'rgba(51, 65, 85, 0.8)';
-            }}
-          >
-            Gözat...
-          </button>
-        </div>
-      </div>
-
-      {/* SİTEYE GÖRE UYARLANMIŞ İNDİRİLEBİLİR SEÇENEKLER BÖLÜMÜ */}
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 2 }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-          <span
-            style={{
-              fontSize: 10,
-              fontWeight: 800,
-              color: '#94a3b8',
-              textTransform: 'uppercase',
-              letterSpacing: '0.05em',
-            }}
-          >
-            Bu Site İçin İndirilebilir Seçenekler:
-          </span>
-          {loading && (
-            <span
-              style={{
-                fontSize: 10,
-                color: '#38bdf8',
-                fontWeight: 700,
-                display: 'flex',
-                alignItems: 'center',
-                gap: 4,
-              }}
-            >
-              <span style={{ animation: 'spin 1s linear infinite', display: 'inline-block' }}>
-                🔄
-              </span>{' '}
-              Taranıyor...
-            </span>
-          )}
-        </div>
-
-        {/* 1. DURUM: DİZİ & FİLM SİTELERİ (HLS AKIŞLARI - Ddizi, HD Film Cehennemi, Dizibox vb.) */}
-        {siteProfile === 'hls' && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            {/* Medya / Dosya Özet Kartı */}
             <div
-              onClick={() => {
-                setIsAudioMode(false);
-                setSelectedFormat('best');
-              }}
               style={{
-                background: !isAudioMode ? 'rgba(37, 99, 235, 0.18)' : 'rgba(15, 23, 42, 0.6)',
-                border: !isAudioMode
-                  ? '1.5px solid #3b82f6'
-                  : '1px solid rgba(255, 255, 255, 0.08)',
+                background: 'var(--panel)',
+                border: '1px solid var(--border)',
+                borderRadius: 12,
                 padding: '10px 12px',
-                borderRadius: 10,
-                cursor: 'pointer',
                 display: 'flex',
+                gap: 12,
                 alignItems: 'center',
-                gap: 10,
-                transition: 'all 0.15s',
               }}
             >
-              <div style={{ fontSize: 24 }}>🎬</div>
-              <div style={{ flex: 1 }}>
-                <div
-                  style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}
-                >
-                  <div
-                    style={{
-                      fontWeight: 800,
-                      fontSize: 12,
-                      color: !isAudioMode ? '#60a5fa' : '#f8fafc',
-                    }}
-                  >
-                    Tam Bölüm / Film Videosu (MP4)
-                  </div>
-                  <span
-                    style={{
-                      fontSize: 10,
-                      fontWeight: 800,
-                      padding: '2px 6px',
-                      borderRadius: 4,
-                      background: '#2563eb',
-                      color: '#fff',
-                    }}
-                  >
-                    Orijinal Kalite
-                  </span>
-                </div>
-                <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 2 }}>
-                  Video ve ses kanalları birleştirilerek en yüksek netlikte MP4 olarak indirilir.
-                </div>
-              </div>
-            </div>
-
-            <div
-              onClick={() => {
-                setIsAudioMode(true);
-                setSelectedFormat('bestaudio/best');
-              }}
-              style={{
-                background: isAudioMode ? 'rgba(245, 158, 11, 0.18)' : 'rgba(15, 23, 42, 0.6)',
-                border: isAudioMode ? '1.5px solid #f59e0b' : '1px solid rgba(255, 255, 255, 0.08)',
-                padding: '10px 12px',
-                borderRadius: 10,
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                gap: 10,
-                transition: 'all 0.15s',
-              }}
-            >
-              <div style={{ fontSize: 24 }}>🎵</div>
-              <div style={{ flex: 1 }}>
-                <div
-                  style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}
-                >
-                  <div
-                    style={{
-                      fontWeight: 800,
-                      fontSize: 12,
-                      color: isAudioMode ? '#fbbf24' : '#f8fafc',
-                    }}
-                  >
-                    Sadece Ses İzi (MP3)
-                  </div>
-                  <span
-                    style={{
-                      fontSize: 10,
-                      fontWeight: 800,
-                      padding: '2px 6px',
-                      borderRadius: 4,
-                      background: '#d97706',
-                      color: '#fff',
-                    }}
-                  >
-                    MP3 Ses
-                  </span>
-                </div>
-                <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 2 }}>
-                  Yalnızca Türkçe dublaj / orijinal ses parçası yüksek kalitede MP3 olarak
-                  ayıklanır.
-                </div>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* 2. DURUM: YOUTUBE & SOSYAL MEDYA (SADECE GERÇEKTEN MEVCUT OLAN ÇÖZÜNÜRLÜKLER) */}
-        {(siteProfile === 'youtube' || siteProfile === 'social') && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            {/* Video vs Ses Mod Seçimi */}
-            <div
-              style={{
-                display: 'flex',
-                gap: 6,
-                background: 'rgba(15, 23, 42, 0.6)',
-                padding: 3,
-                borderRadius: 10,
-                border: '1px solid rgba(255, 255, 255, 0.06)',
-              }}
-            >
-              <button
-                onClick={() => setIsAudioMode(false)}
-                style={{
-                  flex: 1,
-                  padding: '6px 10px',
-                  borderRadius: 7,
-                  border: 0,
-                  background: !isAudioMode
-                    ? 'linear-gradient(135deg, #2563eb 0%, #1d4ed8 100%)'
-                    : 'transparent',
-                  color: !isAudioMode ? '#ffffff' : '#94a3b8',
-                  fontSize: 11,
-                  fontWeight: 800,
-                  cursor: 'pointer',
-                  boxShadow: !isAudioMode ? '0 2px 8px rgba(37, 99, 235, 0.4)' : 'none',
-                  transition: 'all 0.15s',
-                }}
-              >
-                🎬 Video Olarak İndir
-              </button>
-              <button
-                onClick={() => setIsAudioMode(true)}
-                style={{
-                  flex: 1,
-                  padding: '6px 10px',
-                  borderRadius: 7,
-                  border: 0,
-                  background: isAudioMode
-                    ? 'linear-gradient(135deg, #f59e0b 0%, #d97706 100%)'
-                    : 'transparent',
-                  color: isAudioMode ? '#ffffff' : '#94a3b8',
-                  fontSize: 11,
-                  fontWeight: 800,
-                  cursor: 'pointer',
-                  boxShadow: isAudioMode ? '0 2px 8px rgba(245, 158, 11, 0.4)' : 'none',
-                  transition: 'all 0.15s',
-                }}
-              >
-                🎵 Sadece Ses (MP3)
-              </button>
-            </div>
-
-            {!isAudioMode ? (
-              <div>
-                {/* SADECE BU VİDEODA VAR OLAN ÇÖZÜNÜRLÜK BUTONLARI */}
-                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 6 }}>
-                  {/* Her zaman En İyi seçeneği */}
-                  <button
-                    onClick={() => setSelectedFormat(videoFormats[0]?.id || 'best')}
-                    style={{
-                      background:
-                        selectedFormat === (videoFormats[0]?.id || 'best') ||
-                        selectedFormat === 'best'
-                          ? 'rgba(37, 99, 235, 0.35)'
-                          : 'rgba(30, 41, 59, 0.6)',
-                      border:
-                        '1px solid ' +
-                        (selectedFormat === (videoFormats[0]?.id || 'best') ||
-                        selectedFormat === 'best'
-                          ? '#3b82f6'
-                          : 'rgba(255,255,255,0.08)'),
-                      color:
-                        selectedFormat === (videoFormats[0]?.id || 'best') ||
-                        selectedFormat === 'best'
-                          ? '#60a5fa'
-                          : '#94a3b8',
-                      padding: '4px 8px',
-                      borderRadius: 6,
-                      fontSize: 10,
-                      fontWeight: 700,
-                      cursor: 'pointer',
-                    }}
-                  >
-                    ⚡ En İyi {availableHeights[0] ? `(${availableHeights[0]}p)` : ''}
-                  </button>
-
-                  {/* Sadece analizde gerçekten bulunan çözünürlükleri dinamik buton yap */}
-                  {availableHeights.map(h => {
-                    const matchFmt = videoFormats.find((f: any) => f.height === h);
-                    const isSelected = matchFmt && selectedFormat === matchFmt.id;
-                    let label = `${h}p`;
-                    if (h >= 2160) label = '4K (2160p)';
-                    else if (h >= 1440) label = '2K (1440p)';
-                    else if (h === 1080) label = '1080p FHD';
-                    else if (h === 720) label = '720p HD';
-                    else if (h === 480) label = '480p SD';
-
-                    return (
-                      <button
-                        key={h}
-                        onClick={() => matchFmt && setSelectedFormat(matchFmt.id)}
-                        style={{
-                          background: isSelected
-                            ? 'rgba(37, 99, 235, 0.35)'
-                            : 'rgba(30, 41, 59, 0.6)',
-                          border:
-                            '1px solid ' + (isSelected ? '#3b82f6' : 'rgba(255,255,255,0.08)'),
-                          color: isSelected ? '#60a5fa' : '#94a3b8',
-                          padding: '4px 8px',
-                          borderRadius: 6,
-                          fontSize: 10,
-                          fontWeight: 700,
-                          cursor: 'pointer',
-                        }}
-                      >
-                        {label}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {/* Sadece bu videoda mevcut formatları listeleyen açılır kutu */}
-                <select
-                  value={selectedFormat}
-                  onChange={e => setSelectedFormat(e.target.value)}
+              {data?.thumbnail ? (
+                <img
+                  src={data.thumbnail}
+                  alt="thumbnail"
                   style={{
-                    width: '100%',
-                    background: 'rgba(15, 23, 42, 0.95)',
-                    border: '1px solid rgba(59, 130, 246, 0.5)',
-                    color: '#f8fafc',
-                    padding: '8px 10px',
+                    width: 92,
+                    height: 54,
+                    objectFit: 'cover',
                     borderRadius: 8,
-                    fontSize: 11,
-                    fontWeight: 600,
-                    outline: 'none',
-                    cursor: 'pointer',
+                    border: '1px solid var(--border)',
+                    flexShrink: 0,
+                  }}
+                />
+              ) : (
+                <div
+                  style={{
+                    width: 48,
+                    height: 48,
+                    borderRadius: 11,
+                    background: profileMeta.bg,
+                    border: `1px solid ${profileMeta.color}40`,
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    fontSize: 22,
+                    flexShrink: 0,
                   }}
                 >
-                  {videoFormats.length > 0 ? (
-                    videoFormats.map((f: any) => (
-                      <option
-                        key={f.id}
-                        value={f.id}
-                        style={{ background: '#090d16', color: '#fff' }}
-                      >
-                        {f.resolution || `${f.height}p`} {f.fps ? `• ${f.fps}fps` : ''}{' '}
-                        {f.ext ? `(${f.ext})` : ''} {f.note ? `— ${f.note}` : ''}
-                      </option>
-                    ))
-                  ) : (
-                    <option value="best" style={{ background: '#090d16', color: '#fff' }}>
-                      🎬 En İyi Kalite (Otomatik Seçim)
-                    </option>
-                  )}
-                </select>
-              </div>
-            ) : (
-              <div
-                style={{
-                  background: 'rgba(245, 158, 11, 0.1)',
-                  border: '1px solid rgba(245, 158, 11, 0.3)',
-                  borderRadius: 8,
-                  padding: '8px 12px',
-                  fontSize: 11,
-                  color: '#fde68a',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 8,
-                }}
-              >
-                <span style={{ fontSize: 18 }}>🎵</span>
-                <div>
-                  <div style={{ fontWeight: 800 }}>En Yüksek Ses Kalitesi (MP3)</div>
-                  <div style={{ fontSize: 10, opacity: 0.85 }}>
-                    Video parçası atılarak doğrudan 320 kbps MP3 ses dosyası indirilecektir.
-                  </div>
+                  {profileMeta.badge.slice(0, 2)}
                 </div>
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* GELİŞMİŞ VİDEO SEÇENEKLERİ (Kesit, Altyazı, Ses Dili, Kapsayıcı, Kapak Resmi) */}
-        {(siteProfile === 'youtube' || siteProfile === 'social' || siteProfile === 'hls') && (
-          <div
-            style={{
-              marginTop: 8,
-              background: 'rgba(15, 23, 42, 0.72)',
-              border: '1px solid rgba(255, 255, 255, 0.08)',
-              borderRadius: 10,
-              overflow: 'hidden',
-            }}
-          >
-            <button
-              type="button"
-              onClick={() => setShowVideoExtras(v => !v)}
-              style={{
-                width: '100%',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                padding: '7px 10px',
-                background: 'transparent',
-                border: 0,
-                color: '#93c5fd',
-                fontSize: 11,
-                fontWeight: 700,
-                cursor: 'pointer',
-              }}
-            >
-              <span>✂️ Kesit, Altyazı, Ses Dili & Kapsayıcı Seçenekleri</span>
-              <span>{showVideoExtras ? '▲' : '▼'}</span>
-            </button>
-            {showVideoExtras && (
-              <div
-                style={{
-                  padding: '8px 10px 10px',
-                  borderTop: '1px solid rgba(255,255,255,0.06)',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: 8,
-                  fontSize: 11,
-                }}
-              >
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 6 }}>
-                  <div>
-                    <div style={{ fontSize: 10, color: '#94a3b8', marginBottom: 3 }}>Başlangıç</div>
-                    <input
-                      type="text"
-                      placeholder="00:30"
-                      value={clipStart}
-                      onChange={e => setClipStart(e.target.value)}
-                      style={{
-                        width: '100%',
-                        padding: '5px 7px',
-                        borderRadius: 6,
-                        background: 'rgba(2,6,23,0.8)',
-                        border: '1px solid rgba(255,255,255,0.12)',
-                        color: '#f8fafc',
-                        fontSize: 11,
-                      }}
-                    />
-                  </div>
-                  <div>
-                    <div style={{ fontSize: 10, color: '#94a3b8', marginBottom: 3 }}>Bitiş</div>
-                    <input
-                      type="text"
-                      placeholder="02:15"
-                      value={clipEnd}
-                      onChange={e => setClipEnd(e.target.value)}
-                      style={{
-                        width: '100%',
-                        padding: '5px 7px',
-                        borderRadius: 6,
-                        background: 'rgba(2,6,23,0.8)',
-                        border: '1px solid rgba(255,255,255,0.12)',
-                        color: '#f8fafc',
-                        fontSize: 11,
-                      }}
-                    />
-                  </div>
-                  <div>
-                    <div style={{ fontSize: 10, color: '#94a3b8', marginBottom: 3 }}>Kapsayıcı</div>
-                    <select
-                      value={container}
-                      onChange={e => setContainer(e.target.value as 'mp4' | 'mkv' | 'webm')}
-                      style={{
-                        width: '100%',
-                        padding: '5px 6px',
-                        borderRadius: 6,
-                        background: 'rgba(2,6,23,0.9)',
-                        border: '1px solid rgba(255,255,255,0.12)',
-                        color: '#f8fafc',
-                        fontSize: 11,
-                      }}
-                    >
-                      <option value="mp4">MP4</option>
-                      <option value="mkv">MKV</option>
-                      <option value="webm">WEBM</option>
-                    </select>
-                  </div>
-                </div>
-
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
-                  <div>
-                    <div style={{ fontSize: 10, color: '#94a3b8', marginBottom: 3 }}>Altyazı</div>
-                    <select
-                      value={subtitleLang}
-                      onChange={e => setSubtitleLang(e.target.value)}
-                      style={{
-                        width: '100%',
-                        padding: '5px 6px',
-                        borderRadius: 6,
-                        background: 'rgba(2,6,23,0.9)',
-                        border: '1px solid rgba(255,255,255,0.12)',
-                        color: '#f8fafc',
-                        fontSize: 11,
-                      }}
-                    >
-                      <option value="none">Altyazı yok</option>
-                      <option value="tr,en">Türkçe + İngilizce</option>
-                      <option value="all">Tüm mevcut diller</option>
-                      {subtitlesList.map(s => (
-                        <option key={s.lang} value={s.lang}>
-                          {s.name} ({s.lang}){s.auto ? ' [Oto]' : ''}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div>
-                    <div style={{ fontSize: 10, color: '#94a3b8', marginBottom: 3 }}>Ses Dili</div>
-                    <select
-                      value={audioLang}
-                      onChange={e => setAudioLang(e.target.value)}
-                      style={{
-                        width: '100%',
-                        padding: '5px 6px',
-                        borderRadius: 6,
-                        background: 'rgba(2,6,23,0.9)',
-                        border: '1px solid rgba(255,255,255,0.12)',
-                        color: '#f8fafc',
-                        fontSize: 11,
-                      }}
-                    >
-                      <option value="">Varsayılan ses</option>
-                      {audioLanguages.map(a => (
-                        <option key={a.lang} value={a.lang}>
-                          {a.label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
-
-                <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', color: '#cbd5e1' }}>
-                  <label
+              )}
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  <span
                     style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: 5,
-                      cursor: 'pointer',
+                      fontSize: 10,
+                      fontWeight: 800,
+                      padding: '2px 7px',
+                      borderRadius: 6,
+                      background: profileMeta.bg,
+                      color: profileMeta.color,
+                      border: `1px solid ${profileMeta.color}40`,
                     }}
                   >
-                    <input
-                      type="checkbox"
-                      checked={embedThumbnail}
-                      onChange={e => setEmbedThumbnail(e.target.checked)}
-                    />
-                    <span>Kapak resmi göm</span>
+                    {profileMeta.badge}
+                  </span>
+                  {data?.filesize > 0 && (
+                    <span
+                      className="tech-mono"
+                      style={{
+                        fontSize: 10,
+                        fontWeight: 700,
+                        color: 'var(--muted)',
+                        background: 'var(--panel-2)',
+                        padding: '2px 6px',
+                        borderRadius: 6,
+                        border: '1px solid var(--border)',
+                      }}
+                    >
+                      {formatBytes(data.filesize)}
+                    </span>
+                  )}
+                </div>
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    marginTop: 5,
+                  }}
+                >
+                  <div
+                    className="tech-mono"
+                    style={{
+                      flex: 1,
+                      fontSize: 10.5,
+                      color: 'var(--muted)',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                    }}
+                    title={displayUrl}
+                  >
+                    {displayUrl || 'Bağlantı algılandı...'}
+                  </div>
+                  {displayUrl && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard?.writeText(displayUrl);
+                        setCopiedUrl(true);
+                        setTimeout(() => setCopiedUrl(false), 1500);
+                      }}
+                      style={{
+                        fontSize: 10,
+                        fontWeight: 700,
+                        padding: '2px 7px',
+                        borderRadius: 5,
+                        border: '1px solid var(--border)',
+                        background: 'var(--panel-2)',
+                        color: copiedUrl ? '#22c55e' : 'var(--text)',
+                        cursor: 'pointer',
+                        flexShrink: 0,
+                      }}
+                    >
+                      {copiedUrl ? '✓ Kopyalandı' : 'URL Kopyala'}
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Dosya Adı + Kayıt Klasörü */}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <label
+                  style={{
+                    fontSize: 10.5,
+                    fontWeight: 800,
+                    color: 'var(--muted)',
+                    textTransform: 'uppercase',
+                    letterSpacing: '0.04em',
+                  }}
+                >
+                  Dosya Adı
+                </label>
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    background: 'var(--panel)',
+                    borderRadius: 9,
+                    border: '1px solid var(--border-2)',
+                    overflow: 'hidden',
+                  }}
+                >
+                  <input
+                    type="text"
+                    value={customTitle}
+                    onChange={e => setCustomTitle(e.target.value)}
+                    placeholder="Dosya adını girin..."
+                    style={{
+                      flex: 1,
+                      background: 'transparent',
+                      border: 0,
+                      color: 'var(--text-bright)',
+                      fontSize: 12.5,
+                      fontWeight: 600,
+                      padding: '8px 11px',
+                      outline: 'none',
+                    }}
+                  />
+                  <span
+                    className="tech-mono"
+                    style={{
+                      fontSize: 11,
+                      fontWeight: 800,
+                      color: 'var(--accent-solid)',
+                      background: 'var(--panel-2)',
+                      padding: '8px 10px',
+                      borderLeft: '1px solid var(--border)',
+                    }}
+                  >
+                    {profileMeta.ext}
+                  </span>
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <div
+                  style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}
+                >
+                  <label
+                    style={{
+                      fontSize: 10.5,
+                      fontWeight: 800,
+                      color: 'var(--muted)',
+                      textTransform: 'uppercase',
+                      letterSpacing: '0.04em',
+                    }}
+                  >
+                    Kayıt Klasörü
                   </label>
-                  {subtitleLang !== 'none' && (
+                  {diskSpace?.free && (
+                    <span style={{ fontSize: 10.5, color: '#10b981', fontWeight: 700 }}>
+                      💾 Boş Alan: {diskSpace.free}
+                    </span>
+                  )}
+                </div>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <div
+                    className="tech-mono"
+                    style={{
+                      flex: 1,
+                      fontSize: 11,
+                      background: 'var(--panel)',
+                      padding: '8px 10px',
+                      borderRadius: 9,
+                      border: '1px solid var(--border)',
+                      color: 'var(--text)',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                    }}
+                    title={outDir}
+                  >
+                    📁 {outDir || 'Varsayılan İndirme Klasörü'}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleSelectFolder}
+                    style={{
+                      background: 'var(--panel-2)',
+                      border: '1px solid var(--border)',
+                      borderRadius: 9,
+                      color: 'var(--text-bright)',
+                      padding: '0 13px',
+                      fontSize: 11.5,
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    Gözat...
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Format / Kalite Seçimi */}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+              <div
+                style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}
+              >
+                <span
+                  style={{
+                    fontSize: 10.5,
+                    fontWeight: 800,
+                    color: 'var(--muted)',
+                    textTransform: 'uppercase',
+                    letterSpacing: '0.04em',
+                  }}
+                >
+                  İndirme Formatı & Kalite
+                </span>
+                {loading && (
+                  <span style={{ fontSize: 10.5, color: 'var(--accent-solid)', fontWeight: 700 }}>
+                    🔄 Çözünürlükler taranıyor...
+                  </span>
+                )}
+              </div>
+
+              {siteProfile === 'hls' && (
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsAudioMode(false);
+                      setSelectedFormat('best');
+                    }}
+                    style={{
+                      textAlign: 'left',
+                      padding: '10px 12px',
+                      borderRadius: 10,
+                      cursor: 'pointer',
+                      background: !isAudioMode
+                        ? 'color-mix(in srgb, var(--accent-solid) 14%, var(--panel))'
+                        : 'var(--panel)',
+                      border: !isAudioMode
+                        ? '1.5px solid var(--accent-solid)'
+                        : '1px solid var(--border)',
+                      color: 'var(--text)',
+                    }}
+                  >
+                    <div style={{ fontWeight: 800, fontSize: 12, color: 'var(--text-bright)' }}>
+                      🎬 Tam Video ({container.toUpperCase()})
+                    </div>
+                    <div style={{ fontSize: 10.5, color: 'var(--muted)', marginTop: 2 }}>
+                      En yüksek çözünürlük + ses
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsAudioMode(true);
+                      setSelectedFormat('bestaudio/best');
+                    }}
+                    style={{
+                      textAlign: 'left',
+                      padding: '10px 12px',
+                      borderRadius: 10,
+                      cursor: 'pointer',
+                      background: isAudioMode ? 'rgba(245, 158, 11, 0.14)' : 'var(--panel)',
+                      border: isAudioMode ? '1.5px solid #f59e0b' : '1px solid var(--border)',
+                      color: 'var(--text)',
+                    }}
+                  >
+                    <div style={{ fontWeight: 800, fontSize: 12, color: 'var(--text-bright)' }}>
+                      🎵 Sadece Ses (MP3)
+                    </div>
+                    <div style={{ fontSize: 10.5, color: 'var(--muted)', marginTop: 2 }}>
+                      Yüksek kalite ses kaydı
+                    </div>
+                  </button>
+                </div>
+              )}
+
+              {(siteProfile === 'youtube' || siteProfile === 'social') && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div
+                    style={{
+                      display: 'flex',
+                      gap: 4,
+                      background: 'var(--panel-2)',
+                      padding: 3,
+                      borderRadius: 9,
+                      border: '1px solid var(--border)',
+                    }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setIsAudioMode(false)}
+                      style={{
+                        flex: 1,
+                        padding: '6px 10px',
+                        borderRadius: 7,
+                        border: 0,
+                        background: !isAudioMode ? 'var(--accent-solid)' : 'transparent',
+                        color: !isAudioMode ? '#fff' : 'var(--muted)',
+                        fontSize: 11.5,
+                        fontWeight: 800,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      🎬 Video
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setIsAudioMode(true)}
+                      style={{
+                        flex: 1,
+                        padding: '6px 10px',
+                        borderRadius: 7,
+                        border: 0,
+                        background: isAudioMode ? '#f59e0b' : 'transparent',
+                        color: isAudioMode ? '#fff' : 'var(--muted)',
+                        fontSize: 11.5,
+                        fontWeight: 800,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      🎵 Sadece Ses (MP3)
+                    </button>
+                  </div>
+
+                  {!isAudioMode ? (
                     <>
-                      <label
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          onClick={() => setSelectedFormat(videoFormats[0]?.id || 'best')}
+                          style={{
+                            padding: '5px 9px',
+                            borderRadius: 7,
+                            fontSize: 11,
+                            fontWeight: 700,
+                            cursor: 'pointer',
+                            background:
+                              selectedFormat === (videoFormats[0]?.id || 'best') ||
+                              selectedFormat === 'best'
+                                ? 'var(--accent-solid)'
+                                : 'var(--panel)',
+                            color:
+                              selectedFormat === (videoFormats[0]?.id || 'best') ||
+                              selectedFormat === 'best'
+                                ? '#fff'
+                                : 'var(--text)',
+                            border: '1px solid var(--border)',
+                          }}
+                        >
+                          ⚡ En İyi {availableHeights[0] ? `(${availableHeights[0]}p)` : ''}
+                        </button>
+                        {availableHeights.map(h => {
+                          const matchFmt = videoFormats.find((f: any) => f.height === h);
+                          const isSel = matchFmt && selectedFormat === matchFmt.id;
+                          const label =
+                            h >= 2160
+                              ? '4K'
+                              : h >= 1440
+                                ? '2K'
+                                : h === 1080
+                                  ? '1080p FHD'
+                                  : h === 720
+                                    ? '720p HD'
+                                    : `${h}p`;
+                          return (
+                            <button
+                              key={h}
+                              type="button"
+                              onClick={() => matchFmt && setSelectedFormat(matchFmt.id)}
+                              style={{
+                                padding: '5px 9px',
+                                borderRadius: 7,
+                                fontSize: 11,
+                                fontWeight: 700,
+                                cursor: 'pointer',
+                                background: isSel ? 'var(--accent-solid)' : 'var(--panel)',
+                                color: isSel ? '#fff' : 'var(--text)',
+                                border: '1px solid var(--border)',
+                              }}
+                            >
+                              {label}
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      <select
+                        value={selectedFormat}
+                        onChange={e => setSelectedFormat(e.target.value)}
                         style={{
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: 5,
-                          cursor: 'pointer',
+                          width: '100%',
+                          background: 'var(--panel)',
+                          border: '1px solid var(--border)',
+                          color: 'var(--text-bright)',
+                          padding: '8px 10px',
+                          borderRadius: 8,
+                          fontSize: 11.5,
+                          fontWeight: 600,
                         }}
                       >
-                        <input
-                          type="checkbox"
-                          checked={embedSubtitles}
-                          disabled={subtitleOnly}
-                          onChange={e => setEmbedSubtitles(e.target.checked)}
-                        />
-                        <span>Altyazıyı videoya göm</span>
-                      </label>
-                      <label
+                        {videoFormats.length > 0 ? (
+                          videoFormats.map((f: any) => (
+                            <option key={f.id} value={f.id}>
+                              {f.resolution || `${f.height}p`} {f.fps ? `• ${f.fps}fps` : ''}{' '}
+                              {f.ext ? `(${f.ext})` : ''}{' '}
+                              {f.filesize > 0 ? `• ${formatBytes(f.filesize)}` : ''}{' '}
+                              {f.note ? `— ${f.note}` : ''}
+                            </option>
+                          ))
+                        ) : (
+                          <option value="best">🎬 En İyi Kalite (Otomatik Seçim)</option>
+                        )}
+                      </select>
+                    </>
+                  ) : (
+                    <div
+                      style={{
+                        background: 'rgba(245, 158, 11, 0.1)',
+                        border: '1px solid rgba(245, 158, 11, 0.3)',
+                        borderRadius: 9,
+                        padding: '9px 12px',
+                        fontSize: 11.5,
+                        color: 'var(--text)',
+                      }}
+                    >
+                      🎵 En yüksek kalitede MP3 ses dosyası indirilecektir.
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {siteProfile === 'file' && (
+                <div
+                  style={{
+                    background: 'var(--panel)',
+                    border: '1px solid rgba(16, 185, 129, 0.35)',
+                    borderRadius: 10,
+                    padding: '10px 12px',
+                    fontSize: 11.5,
+                    color: 'var(--text)',
+                  }}
+                >
+                  🚀 <strong style={{ color: '#10b981' }}>Çok Parçalı Hızlandırıcı:</strong> Dosya
+                  eşzamanlı bağlantılara bölünerek maksimum hızda indirilir ve duraklatıp devam
+                  ettirilebilir.
+                </div>
+              )}
+
+              {siteProfile === 'audio' && (
+                <div
+                  style={{
+                    background: 'var(--panel)',
+                    border: '1px solid rgba(245, 158, 11, 0.35)',
+                    borderRadius: 10,
+                    padding: '10px 12px',
+                    fontSize: 11.5,
+                    color: 'var(--text)',
+                  }}
+                >
+                  🎵 <strong style={{ color: '#f59e0b' }}>Yüksek Kaliteli Ses:</strong> MP3 olarak
+                  kaydedilir.
+                </div>
+              )}
+            </div>
+
+            {/* Gelişmiş Seçenekler (Katlanabilir) */}
+            <div
+              style={{
+                background: 'var(--panel)',
+                border: '1px solid var(--border)',
+                borderRadius: 10,
+                overflow: 'hidden',
+              }}
+            >
+              <button
+                type="button"
+                onClick={() => setShowVideoExtras(v => !v)}
+                style={{
+                  width: '100%',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  padding: '8px 12px',
+                  background: 'transparent',
+                  border: 0,
+                  color: 'var(--accent-solid)',
+                  fontSize: 11.5,
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                }}
+              >
+                <span>⚙️ Gelişmiş Seçenekler (Hız Limiti, Kesit, Altyazı, Kapsayıcı)</span>
+                <span>{showVideoExtras ? '▲' : '▼'}</span>
+              </button>
+              {showVideoExtras && (
+                <div
+                  style={{
+                    padding: '10px 12px 12px',
+                    borderTop: '1px solid var(--border)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8,
+                    fontSize: 11,
+                  }}
+                >
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8 }}>
+                    <div>
+                      <div style={{ fontSize: 10, color: 'var(--muted)', marginBottom: 3 }}>
+                        Hız Limiti (KB/sn)
+                      </div>
+                      <input
+                        type="number"
+                        min={0}
+                        value={speedLimitKB}
+                        onChange={e => setSpeedLimitKB(Math.max(0, parseInt(e.target.value) || 0))}
+                        placeholder="0 = sınırsız"
                         style={{
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: 5,
-                          cursor: 'pointer',
+                          width: '100%',
+                          padding: '6px 8px',
+                          borderRadius: 7,
+                          background: 'var(--panel-2)',
+                          border: '1px solid var(--border)',
+                          color: 'var(--text-bright)',
+                          fontSize: 11,
                         }}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={subtitleOnly}
-                          onChange={e => setSubtitleOnly(e.target.checked)}
-                        />
-                        <span>Sadece altyazı indir</span>
-                      </label>
+                      />
+                    </div>
+                    {siteProfile !== 'file' && (
+                      <>
+                        <div>
+                          <div style={{ fontSize: 10, color: 'var(--muted)', marginBottom: 3 }}>
+                            Kesit Başlangıç
+                          </div>
+                          <input
+                            type="text"
+                            placeholder="00:30"
+                            value={clipStart}
+                            onChange={e => setClipStart(e.target.value)}
+                            style={{
+                              width: '100%',
+                              padding: '6px 8px',
+                              borderRadius: 7,
+                              background: 'var(--panel-2)',
+                              border: '1px solid var(--border)',
+                              color: 'var(--text-bright)',
+                              fontSize: 11,
+                            }}
+                          />
+                        </div>
+                        <div>
+                          <div style={{ fontSize: 10, color: 'var(--muted)', marginBottom: 3 }}>
+                            Kesit Bitiş
+                          </div>
+                          <input
+                            type="text"
+                            placeholder="02:15"
+                            value={clipEnd}
+                            onChange={e => setClipEnd(e.target.value)}
+                            style={{
+                              width: '100%',
+                              padding: '6px 8px',
+                              borderRadius: 7,
+                              background: 'var(--panel-2)',
+                              border: '1px solid var(--border)',
+                              color: 'var(--text-bright)',
+                              fontSize: 11,
+                            }}
+                          />
+                        </div>
+                      </>
+                    )}
+                  </div>
+
+                  {siteProfile !== 'file' && (
+                    <>
+                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8 }}>
+                        <div>
+                          <div style={{ fontSize: 10, color: 'var(--muted)', marginBottom: 3 }}>
+                            Kapsayıcı
+                          </div>
+                          <select
+                            value={container}
+                            onChange={e => setContainer(e.target.value as 'mp4' | 'mkv' | 'webm')}
+                            style={{
+                              width: '100%',
+                              padding: '6px 8px',
+                              borderRadius: 7,
+                              background: 'var(--panel-2)',
+                              border: '1px solid var(--border)',
+                              color: 'var(--text-bright)',
+                              fontSize: 11,
+                            }}
+                          >
+                            <option value="mp4">MP4</option>
+                            <option value="mkv">MKV</option>
+                            <option value="webm">WEBM</option>
+                          </select>
+                        </div>
+                        <div>
+                          <div style={{ fontSize: 10, color: 'var(--muted)', marginBottom: 3 }}>
+                            Altyazı
+                          </div>
+                          <select
+                            value={subtitleLang}
+                            onChange={e => setSubtitleLang(e.target.value)}
+                            style={{
+                              width: '100%',
+                              padding: '6px 8px',
+                              borderRadius: 7,
+                              background: 'var(--panel-2)',
+                              border: '1px solid var(--border)',
+                              color: 'var(--text-bright)',
+                              fontSize: 11,
+                            }}
+                          >
+                            <option value="none">Yok</option>
+                            <option value="tr,en">TR + EN</option>
+                            <option value="all">Tümü</option>
+                            {subtitlesList.map(s => (
+                              <option key={s.lang} value={s.lang}>
+                                {s.name} ({s.lang})
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div>
+                          <div style={{ fontSize: 10, color: 'var(--muted)', marginBottom: 3 }}>
+                            Ses Dili
+                          </div>
+                          <select
+                            value={audioLang}
+                            onChange={e => setAudioLang(e.target.value)}
+                            style={{
+                              width: '100%',
+                              padding: '6px 8px',
+                              borderRadius: 7,
+                              background: 'var(--panel-2)',
+                              border: '1px solid var(--border)',
+                              color: 'var(--text-bright)',
+                              fontSize: 11,
+                            }}
+                          >
+                            <option value="">Varsayılan</option>
+                            {audioLanguages.map(a => (
+                              <option key={a.lang} value={a.lang}>
+                                {a.label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
+
+                      <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
+                        <label
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 5,
+                            cursor: 'pointer',
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={embedThumbnail}
+                            onChange={e => setEmbedThumbnail(e.target.checked)}
+                          />
+                          <span>Kapak resmi göm</span>
+                        </label>
+                        {subtitleLang !== 'none' && (
+                          <>
+                            <label
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 5,
+                                cursor: 'pointer',
+                              }}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={embedSubtitles}
+                                disabled={subtitleOnly}
+                                onChange={e => setEmbedSubtitles(e.target.checked)}
+                              />
+                              <span>Altyazıyı göm</span>
+                            </label>
+                            <label
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 5,
+                                cursor: 'pointer',
+                              }}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={subtitleOnly}
+                                onChange={e => setSubtitleOnly(e.target.checked)}
+                              />
+                              <span>Sadece altyazı</span>
+                            </label>
+                          </>
+                        )}
+                      </div>
                     </>
                   )}
                 </div>
+              )}
+            </div>
+          </div>
+
+          {/* Alt Eylem Çubuğu */}
+          <div
+            style={{
+              padding: '10px 16px 14px',
+              background: 'var(--panel-2)',
+              borderTop: '1px solid var(--border)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 9,
+              flexShrink: 0,
+            }}
+          >
+            <label
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 7,
+                fontSize: 11,
+                color: 'var(--muted)',
+                cursor: 'pointer',
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={trackInDialog}
+                onChange={e => {
+                  const val = e.target.checked;
+                  setTrackInDialog(val);
+                  window.api?.setConfig?.({ showProgressDialog: val })?.catch?.(() => {});
+                }}
+              />
+              <span>İndirmeyi bu pencerede canlı takip et (ana pencereyi öne getirme)</span>
+            </label>
+
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button
+                type="button"
+                onClick={() => handleStart('download')}
+                disabled={starting}
+                style={{
+                  flex: 2,
+                  border: 0,
+                  padding: '10px 14px',
+                  borderRadius: 10,
+                  background: isAudioMode
+                    ? 'linear-gradient(135deg, #f59e0b, #d97706)'
+                    : 'linear-gradient(135deg, var(--accent-from), var(--accent-to))',
+                  color: '#fff',
+                  fontSize: 12.5,
+                  fontWeight: 900,
+                  cursor: starting ? 'not-allowed' : 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: 6,
+                }}
+              >
+                <span>{isAudioMode ? '🎵' : '🚀'}</span>
+                <span>
+                  {starting ? 'Başlatılıyor...' : isAudioMode ? 'Hemen İndir (MP3)' : 'Hemen İndir'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleStart('queue')}
+                disabled={starting}
+                style={{
+                  flex: 1.1,
+                  border: '1px solid var(--border)',
+                  padding: '10px 12px',
+                  borderRadius: 10,
+                  background: 'var(--panel)',
+                  color: 'var(--text-bright)',
+                  fontSize: 12,
+                  fontWeight: 700,
+                  cursor: starting ? 'not-allowed' : 'pointer',
+                }}
+              >
+                ⏳ Kuyruğa Ekle
+              </button>
+
+              <button
+                type="button"
+                onClick={() => window.api?.closeDialog?.() || window.close()}
+                style={{
+                  border: '1px solid var(--border)',
+                  padding: '10px 14px',
+                  borderRadius: 10,
+                  background: 'transparent',
+                  color: 'var(--muted)',
+                  fontSize: 12,
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                }}
+              >
+                İptal
+              </button>
+            </div>
+          </div>
+        </>
+      )}
+
+      {/* ================== FAZ 2: CANLI İLERLEME PENCERESİ ================== */}
+      {phase === 'progress' && (
+        <div
+          style={{
+            flex: 1,
+            padding: '18px 18px 16px',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 14,
+            overflowY: 'auto',
+          }}
+        >
+          {/* Dosya ve Durum */}
+          <div
+            style={{
+              background: 'var(--panel)',
+              border: '1px solid var(--border)',
+              borderRadius: 12,
+              padding: '12px 14px',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+            }}
+          >
+            <div style={{ minWidth: 0 }}>
+              <div
+                style={{
+                  fontSize: 13.5,
+                  fontWeight: 800,
+                  color: 'var(--text-bright)',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                }}
+                title={customTitle}
+              >
+                {customTitle}
+                {profileMeta.ext}
               </div>
+              <div
+                className="tech-mono"
+                style={{
+                  fontSize: 10.5,
+                  color: 'var(--muted)',
+                  marginTop: 2,
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                📁 {outDir}
+              </div>
+            </div>
+            <span
+              style={{
+                fontSize: 11,
+                fontWeight: 800,
+                padding: '4px 9px',
+                borderRadius: 99,
+                flexShrink: 0,
+                background:
+                  progressState.status === 'error'
+                    ? 'var(--badge-danger-bg)'
+                    : progressState.status === 'paused'
+                      ? 'var(--badge-warning-bg)'
+                      : 'var(--badge-info-bg)',
+                color:
+                  progressState.status === 'error'
+                    ? 'var(--badge-danger-text)'
+                    : progressState.status === 'paused'
+                      ? 'var(--badge-warning-text)'
+                      : 'var(--badge-info-text)',
+              }}
+            >
+              {progressState.status === 'downloading'
+                ? 'İndiriliyor'
+                : progressState.status === 'paused'
+                  ? 'Duraklatıldı'
+                  : progressState.status === 'queued'
+                    ? 'Sırada'
+                    : 'Hata'}
+            </span>
+          </div>
+
+          {/* Büyük İlerleme Çubuğu */}
+          <div
+            style={{
+              background: 'var(--panel)',
+              border: '1px solid var(--border)',
+              borderRadius: 12,
+              padding: 14,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 10,
+            }}
+          >
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'baseline',
+                justifyContent: 'space-between',
+              }}
+            >
+              <span
+                className="tech-mono"
+                style={{ fontSize: 24, fontWeight: 900, color: 'var(--text-bright)' }}
+              >
+                %{progressState.percent}
+              </span>
+              <span
+                className="tech-mono"
+                style={{ fontSize: 13, fontWeight: 800, color: 'var(--accent-solid)' }}
+              >
+                {progressState.speed || '—'}
+              </span>
+            </div>
+
+            <div
+              style={{
+                height: 10,
+                borderRadius: 99,
+                background: 'var(--panel-3)',
+                overflow: 'hidden',
+                border: '1px solid var(--border)',
+              }}
+            >
+              <div
+                style={{
+                  width: `${Math.max(2, progressState.percent)}%`,
+                  height: '100%',
+                  borderRadius: 99,
+                  background:
+                    progressState.status === 'error'
+                      ? '#ef4444'
+                      : progressState.status === 'paused'
+                        ? '#f59e0b'
+                        : 'linear-gradient(90deg, var(--accent-from), var(--accent-to))',
+                  transition: 'width 0.25s ease',
+                }}
+              />
+            </div>
+
+            {/* Metrik Grid */}
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: 'repeat(3, 1fr)',
+                gap: 8,
+                marginTop: 2,
+              }}
+            >
+              <div
+                style={{
+                  background: 'var(--panel-2)',
+                  border: '1px solid var(--border)',
+                  borderRadius: 9,
+                  padding: '8px 10px',
+                }}
+              >
+                <div style={{ fontSize: 10, color: 'var(--muted)' }}>Boyut</div>
+                <div
+                  className="tech-mono"
+                  style={{
+                    fontSize: 12,
+                    fontWeight: 800,
+                    color: 'var(--text-bright)',
+                    marginTop: 2,
+                  }}
+                >
+                  {progressState.total || 'Hesaplanıyor'}
+                </div>
+              </div>
+              <div
+                style={{
+                  background: 'var(--panel-2)',
+                  border: '1px solid var(--border)',
+                  borderRadius: 9,
+                  padding: '8px 10px',
+                }}
+              >
+                <div style={{ fontSize: 10, color: 'var(--muted)' }}>Kalan Süre</div>
+                <div
+                  className="tech-mono"
+                  style={{
+                    fontSize: 12,
+                    fontWeight: 800,
+                    color: 'var(--text-bright)',
+                    marginTop: 2,
+                  }}
+                >
+                  {progressState.eta || '—'}
+                </div>
+              </div>
+              <div
+                style={{
+                  background: 'var(--panel-2)',
+                  border: '1px solid var(--border)',
+                  borderRadius: 9,
+                  padding: '8px 10px',
+                }}
+              >
+                <div style={{ fontSize: 10, color: 'var(--muted)' }}>Geçen Süre</div>
+                <div
+                  className="tech-mono"
+                  style={{
+                    fontSize: 12,
+                    fontWeight: 800,
+                    color: 'var(--text-bright)',
+                    marginTop: 2,
+                  }}
+                >
+                  {formatDurationSec(elapsedSec)}
+                </div>
+              </div>
+            </div>
+
+            {/* 8 Parçalı Bağlantı Aktivite Çubukları */}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 5, marginTop: 2 }}>
+              <div style={{ fontSize: 10, color: 'var(--muted)', fontWeight: 700 }}>
+                Eşzamanlı Bağlantı Aktivitesi
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(8, 1fr)', gap: 4 }}>
+                {Array.from({ length: 8 }).map((_, idx) => {
+                  const pct =
+                    progressState.status === 'downloading'
+                      ? Math.min(100, Math.max(6, progressState.percent + (((idx * 13) % 19) - 9)))
+                      : progressState.percent;
+                  return (
+                    <div
+                      key={idx}
+                      style={{
+                        height: 6,
+                        borderRadius: 4,
+                        background: 'var(--panel-3)',
+                        overflow: 'hidden',
+                      }}
+                    >
+                      <div
+                        style={{
+                          width: `${pct}%`,
+                          height: '100%',
+                          background:
+                            progressState.status === 'paused' ? '#f59e0b' : 'var(--accent-solid)',
+                          transition: 'width 0.3s ease',
+                        }}
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+
+          {/* Canlı Log / Hata Mesajı */}
+          {progressState.error ? (
+            <div
+              style={{
+                background: 'var(--badge-danger-bg)',
+                border: '1px solid var(--badge-danger-border)',
+                color: 'var(--badge-danger-text)',
+                borderRadius: 10,
+                padding: '10px 12px',
+                fontSize: 11.5,
+                lineHeight: 1.45,
+              }}
+            >
+              ⚠️ {progressState.error}
+            </div>
+          ) : (
+            <div
+              className="tech-mono"
+              style={{
+                background: 'var(--panel-2)',
+                border: '1px solid var(--border)',
+                borderRadius: 9,
+                padding: '8px 10px',
+                fontSize: 10.5,
+                color: 'var(--muted)',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+              title={progressState.log}
+            >
+              {progressState.log}
+            </div>
+          )}
+
+          <div style={{ flex: 1 }} />
+
+          {/* Kontrol Butonları */}
+          <div style={{ display: 'flex', gap: 8 }}>
+            {progressState.status === 'downloading' && activeJobId && (
+              <button
+                type="button"
+                onClick={() => window.api?.pauseDownload?.(activeJobId)}
+                style={{
+                  flex: 1,
+                  padding: '10px 12px',
+                  borderRadius: 10,
+                  border: '1px solid var(--border)',
+                  background: 'var(--panel-2)',
+                  color: 'var(--text-bright)',
+                  fontSize: 12,
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                }}
+              >
+                ⏸ Duraklat
+              </button>
+            )}
+            {progressState.status === 'paused' && activeJobId && (
+              <button
+                type="button"
+                onClick={async () => {
+                  await window.api?.resumeDownload?.({ id: activeJobId, opts: activeJobOpts });
+                  setProgressState(prev => ({ ...prev, status: 'downloading', error: '' }));
+                }}
+                style={{
+                  flex: 1,
+                  padding: '10px 12px',
+                  borderRadius: 10,
+                  border: 0,
+                  background: 'var(--accent-solid)',
+                  color: '#fff',
+                  fontSize: 12,
+                  fontWeight: 800,
+                  cursor: 'pointer',
+                }}
+              >
+                ▶ Devam Et
+              </button>
+            )}
+            {progressState.status === 'error' && activeJobOpts && (
+              <button
+                type="button"
+                onClick={async () => {
+                  const res = await window.api?.retryDownload?.(activeJobOpts);
+                  if (res?.id) {
+                    activeJobIdRef.current = res.id;
+                    setActiveJobId(res.id);
+                    startedAtRef.current = Date.now();
+                    setProgressState({
+                      percent: 0,
+                      speed: '',
+                      eta: '',
+                      total: '',
+                      status: 'downloading',
+                      log: 'Yeniden deneniyor...',
+                      error: '',
+                    });
+                  }
+                }}
+                style={{
+                  flex: 1,
+                  padding: '10px 12px',
+                  borderRadius: 10,
+                  border: 0,
+                  background: 'var(--accent-solid)',
+                  color: '#fff',
+                  fontSize: 12,
+                  fontWeight: 800,
+                  cursor: 'pointer',
+                }}
+              >
+                🔄 Tekrar Dene
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => window.api?.closeDialog?.()}
+              style={{
+                flex: 1,
+                padding: '10px 12px',
+                borderRadius: 10,
+                border: '1px solid var(--border)',
+                background: 'var(--panel)',
+                color: 'var(--text)',
+                fontSize: 12,
+                fontWeight: 700,
+                cursor: 'pointer',
+              }}
+            >
+              Arka Plana Al
+            </button>
+
+            {activeJobId && progressState.status !== 'error' && (
+              <button
+                type="button"
+                onClick={() => window.api?.cancelDownload?.(activeJobId)}
+                style={{
+                  padding: '10px 14px',
+                  borderRadius: 10,
+                  border: '1px solid rgba(239, 68, 68, 0.35)',
+                  background: 'rgba(239, 68, 68, 0.1)',
+                  color: '#ef4444',
+                  fontSize: 12,
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                }}
+              >
+                İptal
+              </button>
             )}
           </div>
-        )}
+        </div>
+      )}
 
-        {/* 3. DURUM: DOĞRUDAN DOSYA İNDİRME (ZIP, EXE, PDF, ISO VB.) */}
-        {siteProfile === 'file' && (
+      {/* ================== FAZ 3: ZENGİN İNDİRME TAMAMLANDI EKRANI ================== */}
+      {phase === 'done' && doneInfo && (
+        <div
+          style={{
+            flex: 1,
+            padding: '18px',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 13,
+            overflowY: 'auto',
+          }}
+        >
+          {/* Başarı Kartı */}
           <div
             style={{
-              background: 'rgba(16, 185, 129, 0.1)',
-              border: '1px solid rgba(16, 185, 129, 0.3)',
-              borderRadius: 10,
-              padding: '12px 14px',
+              background: 'var(--badge-success-bg)',
+              border: '1px solid var(--badge-success-border)',
+              borderRadius: 13,
+              padding: '13px 15px',
               display: 'flex',
               alignItems: 'center',
               gap: 12,
             }}
           >
-            <div style={{ fontSize: 28 }}>📦</div>
-            <div>
-              <div style={{ fontWeight: 800, fontSize: 12, color: '#34d399' }}>
-                8 Kanallı Yüksek Hızlı HTTP İndirme
+            <div
+              style={{
+                width: 42,
+                height: 42,
+                borderRadius: 11,
+                background: '#16a34a',
+                color: '#fff',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                fontSize: 20,
+                fontWeight: 900,
+                flexShrink: 0,
+              }}
+            >
+              ✓
+            </div>
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div
+                style={{
+                  fontSize: 14,
+                  fontWeight: 900,
+                  color: 'var(--badge-success-text)',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                }}
+                title={doneInfo.fileName}
+              >
+                {doneInfo.fileName}
               </div>
-              <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 2 }}>
-                Bu dosya doğrudan sunucudan 8 eşzamanlı parçaya bölünerek maksimum bant genişliğiyle
-                indirilecektir.
+              <div style={{ fontSize: 11, color: 'var(--text)', opacity: 0.85, marginTop: 2 }}>
+                Dosya başarıyla kaydedildi ve kullanıma hazır.
               </div>
             </div>
           </div>
-        )}
 
-        {/* 4. DURUM: MÜZİK & SES PLATFORMLARI */}
-        {siteProfile === 'audio' && (
+          {/* Özet Metrikler */}
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 8 }}>
+            <div
+              style={{
+                background: 'var(--panel)',
+                border: '1px solid var(--border)',
+                borderRadius: 10,
+                padding: '9px 11px',
+              }}
+            >
+              <div style={{ fontSize: 10, color: 'var(--muted)' }}>Dosya Boyutu</div>
+              <div
+                className="tech-mono"
+                style={{ fontSize: 13, fontWeight: 800, color: 'var(--text-bright)', marginTop: 2 }}
+              >
+                {doneInfo.size > 0 ? formatBytes(doneInfo.size) : '—'}
+              </div>
+            </div>
+            <div
+              style={{
+                background: 'var(--panel)',
+                border: '1px solid var(--border)',
+                borderRadius: 10,
+                padding: '9px 11px',
+              }}
+            >
+              <div style={{ fontSize: 10, color: 'var(--muted)' }}>Geçen Süre</div>
+              <div
+                className="tech-mono"
+                style={{ fontSize: 13, fontWeight: 800, color: 'var(--text-bright)', marginTop: 2 }}
+              >
+                {formatDurationSec(doneInfo.elapsedSec)}
+              </div>
+            </div>
+            <div
+              style={{
+                background: 'var(--panel)',
+                border: '1px solid var(--border)',
+                borderRadius: 10,
+                padding: '9px 11px',
+              }}
+            >
+              <div style={{ fontSize: 10, color: 'var(--muted)' }}>Ort. Hız</div>
+              <div
+                className="tech-mono"
+                style={{ fontSize: 13, fontWeight: 800, color: '#10b981', marginTop: 2 }}
+              >
+                {doneInfo.avgSpeedBytesPerSec > 0
+                  ? `${formatBytes(doneInfo.avgSpeedBytesPerSec)}/s`
+                  : '—'}
+              </div>
+            </div>
+          </div>
+
+          {/* Kayıt Yolu + Kopyala */}
           <div
             style={{
-              background: 'rgba(245, 158, 11, 0.1)',
-              border: '1px solid rgba(245, 158, 11, 0.3)',
+              background: 'var(--panel)',
+              border: '1px solid var(--border)',
               borderRadius: 10,
-              padding: '12px 14px',
+              padding: '9px 11px',
               display: 'flex',
               alignItems: 'center',
-              gap: 12,
+              gap: 8,
             }}
           >
-            <div style={{ fontSize: 28 }}>🎵</div>
-            <div>
-              <div style={{ fontWeight: 800, fontSize: 12, color: '#fbbf24' }}>
-                Yüksek Kaliteli Ses Yayını (MP3)
-              </div>
-              <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 2 }}>
-                Orijinal ses yayını MP3 formatında netlik kaybı olmadan doğrudan indirilir.
-              </div>
+            <div
+              className="tech-mono"
+              style={{
+                flex: 1,
+                fontSize: 11,
+                color: 'var(--muted)',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+              title={doneInfo.filePath}
+            >
+              📁 {doneInfo.filePath}
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                navigator.clipboard?.writeText(doneInfo.filePath);
+                setCopiedPath(true);
+                setTimeout(() => setCopiedPath(false), 1500);
+              }}
+              style={{
+                fontSize: 10.5,
+                fontWeight: 700,
+                padding: '4px 8px',
+                borderRadius: 6,
+                border: '1px solid var(--border)',
+                background: 'var(--panel-2)',
+                color: copiedPath ? '#22c55e' : 'var(--text)',
+                cursor: 'pointer',
+                flexShrink: 0,
+              }}
+            >
+              {copiedPath ? '✓ Kopyalandı' : 'Yolu Kopyala'}
+            </button>
+          </div>
+
+          {/* Arşiv Çıkarma veya SHA-256 Sonucu */}
+          {extractState.message && (
+            <div
+              style={{
+                fontSize: 11.5,
+                padding: '8px 11px',
+                borderRadius: 9,
+                background: extractState.ok ? 'var(--badge-success-bg)' : 'var(--panel-2)',
+                border: '1px solid var(--border)',
+                color: extractState.ok ? 'var(--badge-success-text)' : 'var(--text)',
+              }}
+            >
+              📦 {extractState.message}
+            </div>
+          )}
+
+          {hashState.value && (
+            <div
+              style={{
+                background: 'var(--panel)',
+                border: '1px solid var(--border)',
+                borderRadius: 9,
+                padding: '8px 10px',
+                display: 'flex',
+                alignItems: 'center',
+                gap: 8,
+              }}
+            >
+              <span style={{ fontSize: 10, fontWeight: 800, color: 'var(--muted)' }}>SHA-256:</span>
+              <code
+                className="tech-mono"
+                style={{
+                  flex: 1,
+                  fontSize: 10,
+                  color: 'var(--text-bright)',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                {hashState.value}
+              </code>
+              <button
+                type="button"
+                onClick={() => navigator.clipboard?.writeText(hashState.value)}
+                style={{
+                  fontSize: 10,
+                  padding: '3px 7px',
+                  borderRadius: 6,
+                  border: '1px solid var(--border)',
+                  background: 'var(--panel-2)',
+                  color: 'var(--text)',
+                  cursor: 'pointer',
+                }}
+              >
+                Kopyala
+              </button>
+            </div>
+          )}
+
+          <div style={{ flex: 1 }} />
+
+          {/* Hızlı Eylem Butonları */}
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button
+                type="button"
+                onClick={() => {
+                  if (doneInfo.filePath) window.api?.openFile?.(doneInfo.filePath);
+                  window.api?.closeDialog?.();
+                }}
+                style={{
+                  flex: 1.4,
+                  padding: '10px 14px',
+                  borderRadius: 10,
+                  border: 0,
+                  background: 'linear-gradient(135deg, var(--accent-from), var(--accent-to))',
+                  color: '#fff',
+                  fontSize: 12.5,
+                  fontWeight: 900,
+                  cursor: 'pointer',
+                }}
+              >
+                ▶ Dosyayı Aç
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (doneInfo.filePath) window.api?.showInFolder?.(doneInfo.filePath);
+                  window.api?.closeDialog?.();
+                }}
+                style={{
+                  flex: 1.2,
+                  padding: '10px 12px',
+                  borderRadius: 10,
+                  border: '1px solid var(--border)',
+                  background: 'var(--panel-2)',
+                  color: 'var(--text-bright)',
+                  fontSize: 12,
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                }}
+              >
+                📂 Klasörde Göster
+              </button>
+            </div>
+
+            <div style={{ display: 'flex', gap: 8 }}>
+              {isDoneArchive && (
+                <button
+                  type="button"
+                  disabled={extractState.loading}
+                  onClick={handleExtractDoneArchive}
+                  style={{
+                    flex: 1,
+                    padding: '8px 10px',
+                    borderRadius: 9,
+                    border: '1px solid var(--border)',
+                    background: 'var(--panel)',
+                    color: 'var(--text)',
+                    fontSize: 11.5,
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                  }}
+                >
+                  📦 {extractState.loading ? 'Çıkarılıyor...' : 'Arşivi Çıkar'}
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={hashState.loading}
+                onClick={handleComputeDoneHash}
+                style={{
+                  flex: 1,
+                  padding: '8px 10px',
+                  borderRadius: 9,
+                  border: '1px solid var(--border)',
+                  background: 'var(--panel)',
+                  color: 'var(--text)',
+                  fontSize: 11.5,
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                }}
+              >
+                🔐 {hashState.loading ? 'Hesaplanıyor...' : 'SHA-256 Doğrula'}
+              </button>
+              <button
+                type="button"
+                onClick={() => window.api?.closeDialog?.()}
+                style={{
+                  padding: '8px 16px',
+                  borderRadius: 9,
+                  border: '1px solid var(--border)',
+                  background: 'transparent',
+                  color: 'var(--muted)',
+                  fontSize: 11.5,
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                }}
+              >
+                Kapat
+              </button>
             </div>
           </div>
-        )}
-      </div>
-
-      <div style={{ flex: 1 }} />
-
-      {/* Alt Eylem Butonları */}
-      <div
-        style={{
-          display: 'flex',
-          gap: 8,
-          paddingTop: 8,
-          borderTop: '1px solid rgba(255, 255, 255, 0.08)',
-        }}
-      >
-        <button
-          onClick={() => handleStart('download')}
-          disabled={starting}
-          style={{
-            flex: 2,
-            border: 0,
-            padding: '11px 14px',
-            borderRadius: 10,
-            background: isAudioMode
-              ? 'linear-gradient(135deg, #f59e0b 0%, #d97706 100%)'
-              : 'linear-gradient(135deg, #2563eb 0%, #1d4ed8 100%)',
-            color: '#ffffff',
-            fontSize: 12,
-            fontWeight: 900,
-            cursor: starting ? 'not-allowed' : 'pointer',
-            boxShadow: isAudioMode
-              ? '0 4px 16px rgba(245, 158, 11, 0.35)'
-              : '0 4px 16px rgba(37, 99, 235, 0.45)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            gap: 6,
-            transition: 'transform 0.1s, opacity 0.15s',
-          }}
-          onMouseDown={e => {
-            e.currentTarget.style.transform = 'scale(0.98)';
-          }}
-          onMouseUp={e => {
-            e.currentTarget.style.transform = 'scale(1)';
-          }}
-        >
-          <span>{isAudioMode ? '🎵' : '🚀'}</span>
-          <span>
-            {starting ? 'Başlatılıyor...' : isAudioMode ? 'Hemen İndir (MP3)' : 'Hemen İndir'}
-          </span>
-        </button>
-
-        <button
-          onClick={() => handleStart('queue')}
-          disabled={starting}
-          title="İndirmeyi kuyruğa ekler, sırası geldiğinde indirir"
-          style={{
-            flex: 1.2,
-            border: '1px solid rgba(255, 255, 255, 0.12)',
-            padding: '11px 12px',
-            borderRadius: 10,
-            background: 'rgba(30, 41, 59, 0.8)',
-            color: '#e2e8f0',
-            fontSize: 12,
-            fontWeight: 700,
-            cursor: starting ? 'not-allowed' : 'pointer',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            gap: 6,
-            transition: 'all 0.15s',
-          }}
-          onMouseEnter={e => {
-            e.currentTarget.style.background = 'rgba(51, 65, 85, 0.9)';
-          }}
-          onMouseLeave={e => {
-            e.currentTarget.style.background = 'rgba(30, 41, 59, 0.8)';
-          }}
-        >
-          <span>⏳</span>
-          <span>Kuyruğa Ekle</span>
-        </button>
-
-        <button
-          onClick={() => window.api?.closeDialog?.() || window.close()}
-          style={{
-            border: '1px solid rgba(255, 255, 255, 0.08)',
-            padding: '11px 14px',
-            borderRadius: 10,
-            background: 'rgba(255, 255, 255, 0.04)',
-            color: '#94a3b8',
-            fontSize: 12,
-            fontWeight: 600,
-            cursor: 'pointer',
-            transition: 'all 0.15s',
-          }}
-          onMouseEnter={e => {
-            e.currentTarget.style.color = '#fff';
-            e.currentTarget.style.background = 'rgba(255, 255, 255, 0.08)';
-          }}
-          onMouseLeave={e => {
-            e.currentTarget.style.color = '#94a3b8';
-            e.currentTarget.style.background = 'rgba(255, 255, 255, 0.04)';
-          }}
-        >
-          İptal
-        </button>
-      </div>
+        </div>
+      )}
     </div>
   );
 }

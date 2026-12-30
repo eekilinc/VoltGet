@@ -39,6 +39,7 @@ import {
 export interface OrchestratorDeps {
   getAppConfig: () => any;
   getMainWindow: () => BrowserWindow | null;
+  getDialogWindow?: () => BrowserWindow | null;
   activeDownloads: Map<string, HttpDownloadController>;
   activeOpts: Map<string, any>;
   pendingQueue: Array<{ id: string; opts: any }>;
@@ -72,6 +73,15 @@ export interface OrchestratorDeps {
 
 export function createDownloadOrchestrator(deps: OrchestratorDeps) {
   const stoppingToKeepIds = new Set<string>();
+
+  function emitDownloadEvent(channel: string, data: any) {
+    const mw = deps.getMainWindow();
+    if (mw && !mw.isDestroyed()) mw.webContents.send(channel, data);
+    if (channel !== 'switch-to-download-tab') {
+      const dw = deps.getDialogWindow?.();
+      if (dw && !dw.isDestroyed()) dw.webContents.send(channel, data);
+    }
+  }
 
   async function doStartDownload(id: string, opts: any): Promise<void> {
     const appConfig = deps.getAppConfig();
@@ -170,7 +180,7 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
           opts: { ...enrichedOpts, title: filename },
           outDir,
         });
-        mainWindow.webContents.send('switch-to-download-tab');
+        if (!opts?.keepDialogOpen) mainWindow.webContents.send('switch-to-download-tab');
       }
       await deps.runMultiPartHttpDownload(id, enrichedOpts, outDir, outPath, filename);
       return;
@@ -417,8 +427,8 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
           const t = d.toString();
           ffStderrTail = (ffStderrTail + t).slice(-1500);
           const parsed = parseFfmpegProgressLine(t);
-          if (parsed && mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send('download-progress', {
+          if (parsed) {
+            emitDownloadEvent('download-progress', {
               id,
               percent: 50,
               total: 'HLS Akışı',
@@ -426,8 +436,8 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
               eta: parsed.time || '',
               raw: `FFmpeg indiriyor: ${parsed.time} (${parsed.speed})`,
             });
-          } else if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send('download-log', {
+          } else {
+            emitDownloadEvent('download-log', {
               id,
               text: '[ffmpeg] ' + t.trim().slice(0, 400),
             });
@@ -566,12 +576,12 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
               ffStderrTail
             );
             if (effectiveCode !== 0) {
-              mainWindow.webContents.send('download-error', {
+              emitDownloadEvent('download-error', {
                 id,
                 error: decodeFfmpegErrorCode(effectiveCode, ffStderrTail, finalUrl),
               });
             }
-            mainWindow.webContents.send('download-done', payload);
+            emitDownloadEvent('download-done', payload);
           }
           try {
             const sendNote = (title: string, body: string) => {
@@ -633,23 +643,19 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
         isFfmpegOk: deps.isFfmpegOk(),
         fetchFn: nativeFetch,
         onLog: text => {
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send('download-log', { id, text });
-          }
+          emitDownloadEvent('download-log', { id, text });
         },
         onProgress: p => {
           if (deps.pausingIds.has(id) || deps.cancelledIds.has(id)) return;
           const mb = (p.totalBytes / (1024 * 1024)).toFixed(1);
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send('download-progress', {
-              id,
-              percent: p.percent,
-              total: `${mb} MB (${p.downloadedSegments}/${p.totalSegments})`,
-              speed: p.speed,
-              eta: '',
-              raw: `Browser-TLS HLS: ${p.downloadedSegments}/${p.totalSegments} parça (${p.speed})`,
-            });
-          }
+          emitDownloadEvent('download-progress', {
+            id,
+            percent: p.percent,
+            total: `${mb} MB (${p.downloadedSegments}/${p.totalSegments})`,
+            speed: p.speed,
+            eta: '',
+            raw: `Browser-TLS HLS: ${p.downloadedSegments}/${p.totalSegments} parça (${p.speed})`,
+          });
           deps.onProgress?.({
             id,
             percent: p.percent,
@@ -687,10 +693,8 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
             date: Date.now(),
           });
           deps.onFileCompleted?.(id, res.filePath);
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            const { payload } = buildFfmpegDonePayload(id, 0, outDir, res.filePath, res.size);
-            mainWindow.webContents.send('download-done', payload);
-          }
+          const { payload } = buildFfmpegDonePayload(id, 0, outDir, res.filePath, res.size);
+          emitDownloadEvent('download-done', payload);
           try {
             const title = 'İndirme tamamlandı (VoltGet)';
             const body = (opts.title || nativeUrl).slice(0, 60);
@@ -730,15 +734,13 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
             deps.activeOpts.delete(id);
             deps.updatePowerSaveBlocker();
             const friendly = /DRM/i.test(msg) ? msg : decodeFfmpegErrorCode(1, msg, nativeUrl);
-            if (mainWindow && !mainWindow.isDestroyed()) {
-              mainWindow.webContents.send('download-error', { id, error: friendly });
-              mainWindow.webContents.send('download-done', {
-                id,
-                code: 1,
-                outDir,
-                size: 0,
-              });
-            }
+            emitDownloadEvent('download-error', { id, error: friendly });
+            emitDownloadEvent('download-done', {
+              id,
+              code: 1,
+              outDir,
+              size: 0,
+            });
             try {
               if (deps.notify) deps.notify('İndirme hatası', friendly, { jobId: id });
               else new Notification({ title: 'İndirme hatası', body: friendly }).show();
@@ -865,15 +867,19 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
     deps.updatePowerSaveBlocker();
 
     if (mainWindow && !mainWindow.isDestroyed()) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.show();
-      mainWindow.focus();
+      if (!opts?.keepDialogOpen) {
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        mainWindow.show();
+        mainWindow.focus();
+      }
       mainWindow.webContents.send('download-started', {
         id,
         opts: { ...opts, url: finalUrl },
         outDir,
       });
-      mainWindow.webContents.send('switch-to-download-tab');
+      if (!opts?.keepDialogOpen) {
+        mainWindow.webContents.send('switch-to-download-tab');
+      }
     }
 
     let downloadedFilePath = '';
@@ -891,25 +897,21 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
       if (prog && prog.percent > 0) {
         const title = deps.activeOpts.get(id)?.title || opts?.title || '';
         deps.onProgress?.({ id, percent: prog.percent, speed: prog.speed, title });
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('download-progress', {
-            id,
-            percent: prog.percent,
-            total: prog.total,
-            speed: prog.speed,
-            eta: prog.eta,
-            raw: prog.raw,
-            title,
-          });
-        }
+        emitDownloadEvent('download-progress', {
+          id,
+          percent: prog.percent,
+          total: prog.total,
+          speed: prog.speed,
+          eta: prog.eta,
+          raw: prog.raw,
+          title,
+        });
       } else if (
-        mainWindow &&
-        !mainWindow.isDestroyed() &&
-        (text.includes('[download]') ||
-          text.includes('[ExtractAudio]') ||
-          text.includes('[Merger]'))
+        text.includes('[download]') ||
+        text.includes('[ExtractAudio]') ||
+        text.includes('[Merger]')
       ) {
-        mainWindow.webContents.send('download-log', { id, text: text.trim().slice(0, 300) });
+        emitDownloadEvent('download-log', { id, text: text.trim().slice(0, 300) });
       }
     });
 
@@ -918,8 +920,7 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
       const errText = d.toString();
       ytDlpStderrTail = (ytDlpStderrTail + errText).slice(-2000);
       log.error('[yt-dlp error output]', { output: errText.slice(0, 300) });
-      if (mainWindow && !mainWindow.isDestroyed())
-        mainWindow.webContents.send('download-log', { id, text: errText.trim().slice(0, 400) });
+      emitDownloadEvent('download-log', { id, text: errText.trim().slice(0, 400) });
     });
 
     proc.on('close', code => {
@@ -1147,10 +1148,8 @@ export function createDownloadOrchestrator(deps: OrchestratorDeps) {
         }
       }
 
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        const { payload } = buildYtDlpDonePayload(id, code ?? 1, outDir, downloadedFilePath);
-        mainWindow.webContents.send('download-done', payload);
-      }
+      const { payload } = buildYtDlpDonePayload(id, code ?? 1, outDir, downloadedFilePath);
+      emitDownloadEvent('download-done', payload);
       try {
         const sendNote = (title: string, body: string) => {
           if (deps.notify) {

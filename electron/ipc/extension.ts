@@ -6,6 +6,7 @@ import {
   detectInstalledBrowsers,
   getNativeHostStatus,
   launchBrowserExtensionsPage,
+  openExtensionFolderSelected,
   registerNativeMessagingHost,
 } from '../app/extensionInstaller.js';
 import { getExtensionToken } from '../security/extensionAuth.js';
@@ -31,24 +32,34 @@ export function registerExtensionIpc(deps: {
     return detectInstalledBrowsers();
   });
 
-  ipcMain.handle('launch-browser-extensions', async (_e, browserId?: string) => {
-    const browsers = detectInstalledBrowsers();
-    const target = browsers.find(b => b.id === browserId) || browsers[0];
-    if (!target) {
-      return { success: false, error: 'Kurulu desteklenen tarayıcı bulunamadı.' };
+  ipcMain.handle(
+    'launch-browser-extensions',
+    async (_e, browserId?: string, opts?: { openFolder?: boolean }) => {
+      const browsers = detectInstalledBrowsers();
+      const target = browsers.find(b => b.id === browserId) || browsers[0];
+      if (!target) {
+        return { success: false, error: 'Kurulu desteklenen tarayıcı bulunamadı.' };
+      }
+      const extDir = deps.getExtensionDir(target.engine === 'firefox' ? 'firefox' : 'chrome');
+      if (fs.existsSync(extDir)) {
+        clipboard.writeText(extDir);
+      }
+      const launched = launchBrowserExtensionsPage(target);
+      // Yan yana sürükle-bırak kurulumu için klasörü Windows Gezgini'nde seçili aç
+      if (opts?.openFolder !== false && fs.existsSync(extDir)) {
+        const opened = openExtensionFolderSelected(extDir);
+        if (!opened) {
+          void shell.openPath(extDir);
+        }
+      }
+      return {
+        success: launched.success,
+        error: launched.error,
+        browser: target,
+        extDir,
+      };
     }
-    const extDir = deps.getExtensionDir(target.engine === 'firefox' ? 'firefox' : 'chrome');
-    if (fs.existsSync(extDir)) {
-      clipboard.writeText(extDir);
-    }
-    const launched = launchBrowserExtensionsPage(target);
-    return {
-      success: launched.success,
-      error: launched.error,
-      browser: target,
-      extDir,
-    };
-  });
+  );
 
   ipcMain.handle('register-native-host', (_e, payload?: { chromiumExtensionIds?: string[] }) => {
     const nmHostJsPath =

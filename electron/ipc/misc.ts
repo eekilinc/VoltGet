@@ -137,16 +137,16 @@ export function registerMiscIpc(deps: {
     if (!deps.canStart()) {
       deps.pendingQueue.push({ id, opts: enrichedOpts });
       const w = deps.getMainWindow();
-      if (w) {
+      if (w && !w.isDestroyed()) {
         w.webContents.send('download-queued', { id, opts: enrichedOpts });
-        w.webContents.send('switch-to-download-tab');
+        if (!opts?.keepDialogOpen) w.webContents.send('switch-to-download-tab');
       }
       return { id, queued: true };
     }
     const w = deps.getMainWindow();
-    if (w) {
+    if (w && !w.isDestroyed()) {
       w.webContents.send('download-started', { id, opts: enrichedOpts, outDir });
-      w.webContents.send('switch-to-download-tab');
+      if (!opts?.keepDialogOpen) w.webContents.send('switch-to-download-tab');
     }
     deps.runMultiPart(id, enrichedOpts, outDir, outPath, filename);
     return { id, outPath };

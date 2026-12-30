@@ -139,6 +139,27 @@ export function launchBrowserExtensionsPage(browser: InstalledBrowser): {
   }
 }
 
+export function openExtensionFolderSelected(extDir: string): boolean {
+  try {
+    if (process.platform === 'win32') {
+      const child = spawn('explorer.exe', [`/select,${extDir}`], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: false,
+      });
+      child.unref();
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+// Sabit RSA açık anahtarından (extension/manifest.json "key") türetilen değişmez Chromium Eklenti Kimliği.
+// Bu sayede tüm Chromium tarayıcılarda kullanıcı token veya ID girmeden otomatik Native Messaging eşleşmesi çalışır.
+export const DEFAULT_CHROMIUM_EXTENSION_ID = 'gnjaimcfoedbikigmjnlockkhcdhiphi';
+
 export interface RegisterNativeHostOptions {
   userDataDir: string;
   appExePath: string;
@@ -162,15 +183,31 @@ const CHROMIUM_REG_KEYS = [
     name: 'Brave',
     key: 'HKCU\\Software\\BraveSoftware\\Brave-Browser\\NativeMessagingHosts\\com.voltget.nm',
   },
+  {
+    name: 'Opera',
+    key: 'HKCU\\Software\\Opera Software\\Opera Stable\\NativeMessagingHosts\\com.voltget.nm',
+  },
+  {
+    name: 'Opera GX',
+    key: 'HKCU\\Software\\Opera Software\\Opera GX Stable\\NativeMessagingHosts\\com.voltget.nm',
+  },
+  { name: 'Vivaldi', key: 'HKCU\\Software\\Vivaldi\\NativeMessagingHosts\\com.voltget.nm' },
+  { name: 'Chromium', key: 'HKCU\\Software\\Chromium\\NativeMessagingHosts\\com.voltget.nm' },
 ];
 
 const FIREFOX_REG_KEY = 'HKCU\\Software\\Mozilla\\NativeMessagingHosts\\com.voltget.nm';
 
 export function buildChromiumOrigins(ids?: string[]): string[] {
-  const cleaned = (ids || [])
-    .map(id => id.trim().toLowerCase())
-    .filter(id => /^[a-p]{32}$/.test(id));
-  return cleaned.map(id => `chrome-extension://${id}/`);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of ids || []) {
+    const id = raw.trim().toLowerCase();
+    if (/^[a-p]{32}$/.test(id) && !seen.has(id)) {
+      seen.add(id);
+      out.push(`chrome-extension://${id}/`);
+    }
+  }
+  return out;
 }
 
 export function registerNativeMessagingHost(
@@ -213,8 +250,12 @@ export function registerNativeMessagingHost(
       registeredBrowsers.push('Firefox');
     }
 
-    // Chromium manifest (Chrome, Edge, Brave)
-    const origins = buildChromiumOrigins(opts.chromiumExtensionIds);
+    // Chromium manifest (Chrome, Edge, Brave, Opera, Opera GX, Vivaldi, Chromium)
+    // Sabit varsayılan VoltGet eklenti kimliği her zaman dahil edilir (sıfır-adım otomatik eşleştirme)
+    const origins = buildChromiumOrigins([
+      DEFAULT_CHROMIUM_EXTENSION_ID,
+      ...(opts.chromiumExtensionIds || []),
+    ]);
     const chromeManifestPath = path.join(manifestDir, 'com.voltget.nm.chrome.json');
     const chromeManifest = {
       name: 'com.voltget.nm',
@@ -262,6 +303,7 @@ export function getNativeHostStatus(userDataDir: string): {
   installed: boolean;
   manifestDir: string;
   chromiumOriginsCount: number;
+  defaultExtensionId: string;
 } {
   const manifestDir = path.join(userDataDir, 'native-messaging');
   const launcherPath = path.join(manifestDir, 'voltget-nm.cmd');
@@ -279,6 +321,7 @@ export function getNativeHostStatus(userDataDir: string): {
     installed: fs.existsSync(launcherPath),
     manifestDir,
     chromiumOriginsCount,
+    defaultExtensionId: DEFAULT_CHROMIUM_EXTENSION_ID,
   };
 }
 

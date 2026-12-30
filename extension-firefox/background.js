@@ -113,6 +113,11 @@ async function probeDesktop(tokenOverride) {
   }
 
   if (!hasToken) {
+    // Sabit eklenti kimliği ile Native Messaging üzerinden sessizce anahtar al
+    const autoToken = await tryNativeAutoPair(true);
+    if (autoToken) {
+      return probeDesktop(autoToken);
+    }
     return { appRunning, connected: false, needsPairing: true, hasToken: false };
   }
 
@@ -131,6 +136,13 @@ async function probeDesktop(tokenOverride) {
       return { appRunning: true, connected: true, needsPairing: false, hasToken: true };
     }
     if (r.status === 401) {
+      // Eski/geçersiz token — Native Messaging'ten güncel anahtarı otomatik çek
+      if (typeof tokenOverride !== 'string') {
+        const refreshed = await tryNativeAutoPair(true);
+        if (refreshed && refreshed !== token) {
+          return probeDesktop(refreshed);
+        }
+      }
       return { appRunning: true, connected: false, needsPairing: true, hasToken: true };
     }
   } catch {
@@ -2033,6 +2045,26 @@ if (chrome.downloads.onDeterminingFilename) {
     } catch {
       done();
     }
+  });
+}
+
+// İlk kurulum ve tarayıcı açılışında sıfır-adım otomatik eşleştirme
+if (chrome.runtime?.onInstalled) {
+  chrome.runtime.onInstalled.addListener(() => {
+    void loadSettings().then(async () => {
+      await tryNativeAutoPair(true);
+      void initWebSocket(true);
+      void refreshActiveTabBadge();
+    });
+  });
+}
+if (chrome.runtime?.onStartup) {
+  chrome.runtime.onStartup.addListener(() => {
+    void loadSettings().then(async () => {
+      await tryNativeAutoPair(false);
+      void initWebSocket(true);
+      void refreshActiveTabBadge();
+    });
   });
 }
 

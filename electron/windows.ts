@@ -23,14 +23,16 @@ export function buildDialogWindowOptions(
   appIcon: string | undefined
 ): BrowserWindowConstructorOptions {
   return {
-    width: 550,
-    height: 600,
+    width: 580,
+    height: 620,
+    minWidth: 480,
+    minHeight: 380,
     frame: false,
     backgroundColor: '#090d16',
     alwaysOnTop: true,
-    resizable: false,
+    resizable: true,
     icon: appIcon,
-    title: 'VoltGet - İndirme Başlat',
+    title: 'VoltGet - İndirme',
     webPreferences: {
       preload: preloadPath,
       nodeIntegration: false,

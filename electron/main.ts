@@ -9,7 +9,7 @@ import {
   tryDirectFileEarlyReturn,
   tryHlsEarlyReturn,
 } from './analyze.js';
-import { syncNativeHostToken } from './app/extensionInstaller.js';
+import { registerNativeMessagingHost, syncNativeHostToken } from './app/extensionInstaller.js';
 import { isFullscreenAppActive } from './app/fullscreenDnd.js';
 import { createMiniWindowController } from './app/miniWindow.js';
 import { createNotificationHelper } from './app/notifications.js';
@@ -657,7 +657,20 @@ if (!gotTheLock) {
     } catch {}
     startSniffServer();
     try {
-      syncNativeHostToken(app.getPath('userData'), getExtensionToken());
+      const token = getExtensionToken();
+      syncNativeHostToken(app.getPath('userData'), token);
+      // Tüm kurulu Chromium tarayıcıları (sabit eklenti ID'siyle) ve Firefox için Native Messaging'i sessizce kaydet
+      const nmRes = registerNativeMessagingHost({
+        userDataDir: app.getPath('userData'),
+        appExePath: process.execPath,
+        nmHostJsPath: path.join(__dirname, 'nm_host.js'),
+        token,
+      });
+      if (nmRes.success && nmRes.registeredBrowsers.length > 0) {
+        log.info('[VoltGet] Native Messaging auto-registered', {
+          browsers: nmRes.registeredBrowsers.join(', '),
+        });
+      }
     } catch {}
 
     // Register IPC handlers before creating window
@@ -1056,9 +1069,23 @@ function handleFileCompleted(jobId: string, fp: string) {
   }
 }
 
+function sendDownloadEvent(channel: string, data: any) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send(channel, data);
+  }
+  if (
+    downloadDialogWindow &&
+    !downloadDialogWindow.isDestroyed() &&
+    channel !== 'switch-to-download-tab'
+  ) {
+    downloadDialogWindow.webContents.send(channel, data);
+  }
+}
+
 const orchestrator = createDownloadOrchestrator({
   getAppConfig: () => appConfig,
   getMainWindow: () => mainWindow,
+  getDialogWindow: () => downloadDialogWindow,
   activeDownloads,
   activeOpts,
   pendingQueue,
@@ -1143,14 +1170,10 @@ async function doStartDownload(id: string, opts: any) {
       speedLimitKB: opts.speedLimitKB ?? appConfig.speedLimitKB,
       onProgress: p => {
         miniProgressMap.set(id, { percent: p.percent, speed: p.speed, title });
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('download-progress', { id, ...p, title });
-        }
+        sendDownloadEvent('download-progress', { id, ...p, title });
       },
       onLog: text => {
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('download-log', { id, text });
-        }
+        sendDownloadEvent('download-log', { id, text });
       },
       onDone: code => {
         activeDownloads.delete(id);
@@ -1201,16 +1224,14 @@ async function doStartDownload(id: string, opts: any) {
         }
         cancelledIds.delete(id);
         pausingIds.delete(id);
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('download-done', {
-            id,
-            code,
-            outDir,
-            filePath: code === 0 ? outDir : undefined,
-            fileName: title,
-            size: 0,
-          });
-        }
+        sendDownloadEvent('download-done', {
+          id,
+          code,
+          outDir,
+          filePath: code === 0 ? outDir : undefined,
+          fileName: title,
+          size: 0,
+        });
         processPending();
       },
     });
@@ -1398,7 +1419,7 @@ registerQueueIpc({
   getDefaultDir: getDefaultDownloadDir,
   updatePowerSaveBlocker,
   send: (ch, data) => {
-    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(ch, data);
+    sendDownloadEvent(ch, data);
   },
   cancelScheduledRetry,
 });
@@ -1559,7 +1580,7 @@ function httpDeps() {
       ) {
         miniProgressMap.delete(data.id);
       }
-      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, data);
+      sendDownloadEvent(channel, data);
     },
     notify: (title: string, body: string, jobId?: string) => {
       showAppNotification(title, body, jobId ? { jobId } : undefined);

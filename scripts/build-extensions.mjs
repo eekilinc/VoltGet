@@ -109,11 +109,24 @@ if (process.argv.includes('--pack')) {
   fs.mkdirSync(outDir, { recursive: true });
 
   const chromeZip = path.join(outDir, `voltget-chrome-extension-v${version}.zip`);
+  const chromeStoreZip = path.join(outDir, `voltget-chrome-store-v${version}.zip`);
   const firefoxZip = path.join(outDir, `voltget-firefox-extension-v${version}.zip`);
   const firefoxXpi = path.join(outDir, `voltget-firefox-extension-v${version}.xpi`);
 
   packDir(chromeDir, chromeZip);
   packDir(firefoxDir, firefoxZip);
   fs.copyFileSync(firefoxZip, firefoxXpi);
-  console.log(`[build-extensions] Packed release archives into ${outDir}`);
+
+  // Store-ready Chromium ZIP without "key" (Chrome Web Store / Edge Add-ons reject manifest "key")
+  const storeTmp = path.join(outDir, '.tmp-chrome-store');
+  fs.rmSync(storeTmp, { recursive: true, force: true });
+  fs.cpSync(chromeDir, storeTmp, { recursive: true });
+  const storeManifestPath = path.join(storeTmp, 'manifest.json');
+  const storeManifest = JSON.parse(fs.readFileSync(storeManifestPath, 'utf8'));
+  delete storeManifest.key;
+  fs.writeFileSync(storeManifestPath, JSON.stringify(storeManifest, null, 2) + '\n', 'utf8');
+  packDir(storeTmp, chromeStoreZip);
+  fs.rmSync(storeTmp, { recursive: true, force: true });
+
+  console.log(`[build-extensions] Packed release & store archives into ${outDir}`);
 }
