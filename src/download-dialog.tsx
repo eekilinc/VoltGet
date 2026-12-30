@@ -30,6 +30,26 @@ function formatDurationSec(sec: number): string {
   return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
 }
 
+function parseSpeedToKB(speedStr?: string): number {
+  const raw = (speedStr || '').trim();
+  if (!raw) return 0;
+  const m = raw.match(/([\d.,]+)\s*(b|kb|kib|mb|mib|gb|gib)?/i);
+  if (!m) return 0;
+  const val = parseFloat(m[1].replace(',', '.'));
+  if (!Number.isFinite(val)) return 0;
+  const unit = (m[2] || 'kb').toLowerCase();
+  if (unit.startsWith('g')) return val * 1024 * 1024;
+  if (unit.startsWith('m')) return val * 1024;
+  if (unit === 'b') return val / 1024;
+  return val;
+}
+
+function formatSpeedKB(kb: number): string {
+  if (!kb || kb <= 0) return '—';
+  if (kb >= 1024) return `${(kb / 1024).toFixed(1)} MB/s`;
+  return `${Math.round(kb)} KB/s`;
+}
+
 function detectSiteProfile(url: string, pageUrl?: string, filename?: string): SiteProfile {
   const combined = `${url || ''} ${pageUrl || ''} ${filename || ''}`.toLowerCase();
   if (
@@ -157,6 +177,9 @@ function DialogApp() {
   });
   const startedAtRef = useRef<number>(0);
   const [elapsedSec, setElapsedSec] = useState<number>(0);
+  const [speedHistory, setSpeedHistory] = useState<number[]>([]);
+  const [peakSpeedKB, setPeakSpeedKB] = useState<number>(0);
+  const [liveSpeedLimitKB, setLiveSpeedLimitKB] = useState<number>(0);
 
   // Tamamlandı ekranı durumu
   const [doneInfo, setDoneInfo] = useState<{
@@ -228,6 +251,11 @@ function DialogApp() {
     const cleanups = [
       window.api.onProgress?.(p => {
         if (!activeJobIdRef.current || p.id !== activeJobIdRef.current) return;
+        const spdKB = parseSpeedToKB(p.speed);
+        if (spdKB > 0) {
+          setSpeedHistory(prev => [...prev.slice(-31), spdKB]);
+          setPeakSpeedKB(prev => Math.max(prev, spdKB));
+        }
         setProgressState(prev => ({
           ...prev,
           status: 'downloading',
@@ -513,6 +541,9 @@ function DialogApp() {
         setActiveJobOpts(downloadOpts);
         startedAtRef.current = Date.now();
         setElapsedSec(0);
+        setSpeedHistory([]);
+        setPeakSpeedKB(0);
+        setLiveSpeedLimitKB(speedLimitKB || 0);
         setProgressState({
           percent: 0,
           speed: '',
@@ -1699,310 +1730,531 @@ function DialogApp() {
 
       {/* ================== FAZ 2: CANLI İLERLEME PENCERESİ ================== */}
       {phase === 'progress' && (
-        <div
-          style={{
-            flex: 1,
-            padding: '18px 18px 16px',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 14,
-            overflowY: 'auto',
-          }}
-        >
-          {/* Dosya ve Durum */}
+        <>
+          <style>{`
+            @keyframes vg-pulse {
+              0%, 100% { opacity: 1; transform: scale(1); }
+              50% { opacity: 0.45; transform: scale(0.82); }
+            }
+            @keyframes vg-shimmer {
+              0% { transform: translateX(-100%); }
+              100% { transform: translateX(220%); }
+            }
+          `}</style>
           <div
             style={{
-              background: 'var(--panel)',
-              border: '1px solid var(--border)',
-              borderRadius: 12,
-              padding: '12px 14px',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 10,
-            }}
-          >
-            <div style={{ minWidth: 0 }}>
-              <div
-                style={{
-                  fontSize: 13.5,
-                  fontWeight: 800,
-                  color: 'var(--text-bright)',
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                }}
-                title={customTitle}
-              >
-                {customTitle}
-                {profileMeta.ext}
-              </div>
-              <div
-                className="tech-mono"
-                style={{
-                  fontSize: 10.5,
-                  color: 'var(--muted)',
-                  marginTop: 2,
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                }}
-              >
-                📁 {outDir}
-              </div>
-            </div>
-            <span
-              style={{
-                fontSize: 11,
-                fontWeight: 800,
-                padding: '4px 9px',
-                borderRadius: 99,
-                flexShrink: 0,
-                background:
-                  progressState.status === 'error'
-                    ? 'var(--badge-danger-bg)'
-                    : progressState.status === 'paused'
-                      ? 'var(--badge-warning-bg)'
-                      : 'var(--badge-info-bg)',
-                color:
-                  progressState.status === 'error'
-                    ? 'var(--badge-danger-text)'
-                    : progressState.status === 'paused'
-                      ? 'var(--badge-warning-text)'
-                      : 'var(--badge-info-text)',
-              }}
-            >
-              {progressState.status === 'downloading'
-                ? 'İndiriliyor'
-                : progressState.status === 'paused'
-                  ? 'Duraklatıldı'
-                  : progressState.status === 'queued'
-                    ? 'Sırada'
-                    : 'Hata'}
-            </span>
-          </div>
-
-          {/* Büyük İlerleme Çubuğu */}
-          <div
-            style={{
-              background: 'var(--panel)',
-              border: '1px solid var(--border)',
-              borderRadius: 12,
-              padding: 14,
+              flex: 1,
+              padding: '15px 16px 12px',
               display: 'flex',
               flexDirection: 'column',
-              gap: 10,
+              gap: 12,
+              overflowY: 'auto',
             }}
           >
+            {/* Dosya Başlık Kartı (Önizleme / İkon + Durum Rozeti) */}
             <div
               style={{
-                display: 'flex',
-                alignItems: 'baseline',
-                justifyContent: 'space-between',
-              }}
-            >
-              <span
-                className="tech-mono"
-                style={{ fontSize: 24, fontWeight: 900, color: 'var(--text-bright)' }}
-              >
-                %{progressState.percent}
-              </span>
-              <span
-                className="tech-mono"
-                style={{ fontSize: 13, fontWeight: 800, color: 'var(--accent-solid)' }}
-              >
-                {progressState.speed || '—'}
-              </span>
-            </div>
-
-            <div
-              style={{
-                height: 10,
-                borderRadius: 99,
-                background: 'var(--panel-3)',
-                overflow: 'hidden',
+                background: 'var(--panel)',
                 border: '1px solid var(--border)',
+                borderRadius: 13,
+                padding: '11px 13px',
+                display: 'flex',
+                alignItems: 'center',
+                gap: 12,
               }}
             >
-              <div
+              {data?.thumbnail ? (
+                <img
+                  src={data.thumbnail}
+                  alt=""
+                  style={{
+                    width: 64,
+                    height: 42,
+                    objectFit: 'cover',
+                    borderRadius: 8,
+                    border: '1px solid var(--border)',
+                    flexShrink: 0,
+                  }}
+                />
+              ) : (
+                <div
+                  style={{
+                    width: 42,
+                    height: 42,
+                    borderRadius: 11,
+                    background: profileMeta.bg,
+                    border: `1px solid ${profileMeta.color}40`,
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    fontSize: 20,
+                    flexShrink: 0,
+                  }}
+                >
+                  {profileMeta.badge.slice(0, 2)}
+                </div>
+              )}
+
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div
+                  style={{
+                    fontSize: 13,
+                    fontWeight: 800,
+                    color: 'var(--text-bright)',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  }}
+                  title={`${customTitle}${profileMeta.ext}`}
+                >
+                  {customTitle}
+                  <span style={{ color: 'var(--accent-solid)', fontWeight: 700 }}>
+                    {profileMeta.ext}
+                  </span>
+                </div>
+                <div
+                  onClick={() => outDir && window.api?.openFolder?.(outDir)}
+                  className="tech-mono"
+                  title={`Klasörü aç: ${outDir}`}
+                  style={{
+                    fontSize: 10.5,
+                    color: 'var(--muted)',
+                    marginTop: 3,
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                    cursor: 'pointer',
+                  }}
+                >
+                  📁 {outDir}
+                </div>
+              </div>
+
+              <span
                 style={{
-                  width: `${Math.max(2, progressState.percent)}%`,
-                  height: '100%',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  fontSize: 11,
+                  fontWeight: 800,
+                  padding: '4px 10px',
                   borderRadius: 99,
+                  flexShrink: 0,
                   background:
                     progressState.status === 'error'
-                      ? '#ef4444'
+                      ? 'var(--badge-danger-bg)'
                       : progressState.status === 'paused'
-                        ? '#f59e0b'
-                        : 'linear-gradient(90deg, var(--accent-from), var(--accent-to))',
-                  transition: 'width 0.25s ease',
+                        ? 'var(--badge-warning-bg)'
+                        : 'var(--badge-info-bg)',
+                  color:
+                    progressState.status === 'error'
+                      ? 'var(--badge-danger-text)'
+                      : progressState.status === 'paused'
+                        ? 'var(--badge-warning-text)'
+                        : 'var(--badge-info-text)',
+                  border:
+                    progressState.status === 'error'
+                      ? '1px solid var(--badge-danger-border)'
+                      : progressState.status === 'paused'
+                        ? '1px solid var(--badge-warning-border)'
+                        : '1px solid var(--badge-info-border)',
                 }}
-              />
+              >
+                <span
+                  style={{
+                    width: 7,
+                    height: 7,
+                    borderRadius: 99,
+                    background:
+                      progressState.status === 'error'
+                        ? '#ef4444'
+                        : progressState.status === 'paused'
+                          ? '#f59e0b'
+                          : '#38bdf8',
+                    animation:
+                      progressState.status === 'downloading'
+                        ? 'vg-pulse 1.3s ease-in-out infinite'
+                        : 'none',
+                  }}
+                />
+                {progressState.status === 'downloading'
+                  ? 'İndiriliyor'
+                  : progressState.status === 'paused'
+                    ? 'Duraklatıldı'
+                    : progressState.status === 'queued'
+                      ? 'Sırada'
+                      : 'Hata'}
+              </span>
             </div>
 
-            {/* Metrik Grid */}
+            {/* Ana İlerleme + Canlı Hız Grafiği Kartı */}
             <div
               style={{
-                display: 'grid',
-                gridTemplateColumns: 'repeat(3, 1fr)',
-                gap: 8,
-                marginTop: 2,
+                background: 'var(--panel)',
+                border: '1px solid var(--border)',
+                borderRadius: 14,
+                padding: '14px 15px',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 12,
               }}
             >
+              {/* Yüzde + Canlı Hız + Anlık Hız Limiti */}
               <div
                 style={{
-                  background: 'var(--panel-2)',
-                  border: '1px solid var(--border)',
-                  borderRadius: 9,
-                  padding: '8px 10px',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 10,
                 }}
               >
-                <div style={{ fontSize: 10, color: 'var(--muted)' }}>Boyut</div>
-                <div
-                  className="tech-mono"
-                  style={{
-                    fontSize: 12,
-                    fontWeight: 800,
-                    color: 'var(--text-bright)',
-                    marginTop: 2,
-                  }}
-                >
-                  {progressState.total || 'Hesaplanıyor'}
+                <div style={{ display: 'flex', alignItems: 'baseline', gap: 10 }}>
+                  <span
+                    className="tech-mono"
+                    style={{
+                      fontSize: 30,
+                      fontWeight: 900,
+                      letterSpacing: '-0.03em',
+                      lineHeight: 1,
+                      color: 'var(--text-bright)',
+                    }}
+                  >
+                    %{progressState.percent}
+                  </span>
+                  <span
+                    className="tech-mono"
+                    style={{
+                      fontSize: 12.5,
+                      fontWeight: 800,
+                      padding: '3px 9px',
+                      borderRadius: 8,
+                      background: 'color-mix(in srgb, var(--accent-solid) 14%, var(--panel-2))',
+                      color: 'var(--accent-solid)',
+                      border: '1px solid color-mix(in srgb, var(--accent-solid) 32%, transparent)',
+                    }}
+                  >
+                    ⚡ {progressState.speed || '—'}
+                  </span>
                 </div>
-              </div>
-              <div
-                style={{
-                  background: 'var(--panel-2)',
-                  border: '1px solid var(--border)',
-                  borderRadius: 9,
-                  padding: '8px 10px',
-                }}
-              >
-                <div style={{ fontSize: 10, color: 'var(--muted)' }}>Kalan Süre</div>
-                <div
-                  className="tech-mono"
-                  style={{
-                    fontSize: 12,
-                    fontWeight: 800,
-                    color: 'var(--text-bright)',
-                    marginTop: 2,
-                  }}
-                >
-                  {progressState.eta || '—'}
-                </div>
-              </div>
-              <div
-                style={{
-                  background: 'var(--panel-2)',
-                  border: '1px solid var(--border)',
-                  borderRadius: 9,
-                  padding: '8px 10px',
-                }}
-              >
-                <div style={{ fontSize: 10, color: 'var(--muted)' }}>Geçen Süre</div>
-                <div
-                  className="tech-mono"
-                  style={{
-                    fontSize: 12,
-                    fontWeight: 800,
-                    color: 'var(--text-bright)',
-                    marginTop: 2,
-                  }}
-                >
-                  {formatDurationSec(elapsedSec)}
-                </div>
-              </div>
-            </div>
 
-            {/* 8 Parçalı Bağlantı Aktivite Çubukları */}
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 5, marginTop: 2 }}>
-              <div style={{ fontSize: 10, color: 'var(--muted)', fontWeight: 700 }}>
-                Eşzamanlı Bağlantı Aktivitesi
+                <select
+                  value={liveSpeedLimitKB}
+                  title="Anlık hız limiti"
+                  onChange={async e => {
+                    const val = parseInt(e.target.value, 10) || 0;
+                    setLiveSpeedLimitKB(val);
+                    await window.api?.setSpeedLimit?.(val);
+                  }}
+                  style={{
+                    padding: '5px 8px',
+                    borderRadius: 8,
+                    border: '1px solid var(--border)',
+                    background: 'var(--panel-2)',
+                    color: 'var(--text)',
+                    fontSize: 10.5,
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                  }}
+                >
+                  <option value={0}>🚀 Sınırsız Hız</option>
+                  <option value={1024}>Limit: 1 MB/s</option>
+                  <option value={2048}>Limit: 2 MB/s</option>
+                  <option value={5120}>Limit: 5 MB/s</option>
+                  <option value={10240}>Limit: 10 MB/s</option>
+                </select>
               </div>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(8, 1fr)', gap: 4 }}>
-                {Array.from({ length: 8 }).map((_, idx) => {
-                  const pct =
-                    progressState.status === 'downloading'
-                      ? Math.min(100, Math.max(6, progressState.percent + (((idx * 13) % 19) - 9)))
-                      : progressState.percent;
-                  return (
+
+              {/* Işıltılı İlerleme Çubuğu */}
+              <div
+                style={{
+                  position: 'relative',
+                  height: 12,
+                  borderRadius: 99,
+                  background: 'var(--panel-3)',
+                  overflow: 'hidden',
+                  border: '1px solid var(--border)',
+                }}
+              >
+                <div
+                  style={{
+                    position: 'relative',
+                    width: `${Math.max(2, progressState.percent)}%`,
+                    height: '100%',
+                    borderRadius: 99,
+                    overflow: 'hidden',
+                    background:
+                      progressState.status === 'error'
+                        ? 'linear-gradient(90deg, #dc2626, #ef4444)'
+                        : progressState.status === 'paused'
+                          ? 'linear-gradient(90deg, #d97706, #f59e0b)'
+                          : 'linear-gradient(90deg, var(--accent-from), var(--accent-to))',
+                    boxShadow:
+                      progressState.status === 'downloading'
+                        ? '0 0 14px color-mix(in srgb, var(--accent-solid) 55%, transparent)'
+                        : 'none',
+                    transition: 'width 0.25s cubic-bezier(0.22, 1, 0.36, 1)',
+                  }}
+                >
+                  {progressState.status === 'downloading' && (
                     <div
-                      key={idx}
                       style={{
-                        height: 6,
-                        borderRadius: 4,
-                        background: 'var(--panel-3)',
-                        overflow: 'hidden',
+                        position: 'absolute',
+                        inset: 0,
+                        width: '45%',
+                        background:
+                          'linear-gradient(90deg, transparent, rgba(255,255,255,0.38), transparent)',
+                        animation: 'vg-shimmer 1.7s linear infinite',
+                      }}
+                    />
+                  )}
+                </div>
+              </div>
+
+              {/* Canlı Hız Grafiği (SVG Sparkline) */}
+              {(() => {
+                const pts = speedHistory.length >= 2 ? speedHistory : [0, ...speedHistory, 0];
+                const maxVal = Math.max(10, ...pts);
+                const w = 480;
+                const h = 48;
+                const coords = pts.map((v, i) => {
+                  const x = (i / Math.max(1, pts.length - 1)) * w;
+                  const y = h - 4 - (v / maxVal) * (h - 10);
+                  return { x, y };
+                });
+                const linePath = coords
+                  .map((c, i) => `${i === 0 ? 'M' : 'L'} ${c.x.toFixed(1)} ${c.y.toFixed(1)}`)
+                  .join(' ');
+                const areaPath = `${linePath} L ${w} ${h} L 0 ${h} Z`;
+                return (
+                  <div
+                    style={{
+                      background: 'var(--panel-2)',
+                      border: '1px solid var(--border)',
+                      borderRadius: 10,
+                      padding: '8px 10px 4px',
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        marginBottom: 4,
                       }}
                     >
-                      <div
-                        style={{
-                          width: `${pct}%`,
-                          height: '100%',
-                          background:
-                            progressState.status === 'paused' ? '#f59e0b' : 'var(--accent-solid)',
-                          transition: 'width 0.3s ease',
-                        }}
-                      />
+                      <span style={{ fontSize: 10, fontWeight: 700, color: 'var(--muted)' }}>
+                        CANLI HIZ GRAFİĞİ
+                      </span>
+                      <span className="tech-mono" style={{ fontSize: 10, color: 'var(--muted)' }}>
+                        Zirve:{' '}
+                        <strong style={{ color: 'var(--text)' }}>
+                          {formatSpeedKB(peakSpeedKB)}
+                        </strong>
+                      </span>
                     </div>
-                  );
-                })}
+                    <svg
+                      viewBox={`0 0 ${w} ${h}`}
+                      preserveAspectRatio="none"
+                      style={{ width: '100%', height: 48, display: 'block' }}
+                    >
+                      <defs>
+                        <linearGradient id="vgSpeedArea" x1="0" y1="0" x2="0" y2="1">
+                          <stop offset="0%" stopColor="var(--accent-solid)" stopOpacity="0.35" />
+                          <stop offset="100%" stopColor="var(--accent-solid)" stopOpacity="0.02" />
+                        </linearGradient>
+                      </defs>
+                      <path d={areaPath} fill="url(#vgSpeedArea)" />
+                      <path
+                        d={linePath}
+                        fill="none"
+                        stroke="var(--accent-solid)"
+                        strokeWidth="2.2"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    </svg>
+                  </div>
+                );
+              })()}
+
+              {/* 4'lü Metrik Kartları */}
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(4, 1fr)',
+                  gap: 7,
+                }}
+              >
+                {[
+                  { label: 'Boyut', val: progressState.total || 'Hesaplanıyor' },
+                  { label: 'Kalan Süre', val: progressState.eta || '—' },
+                  { label: 'Geçen Süre', val: formatDurationSec(elapsedSec) },
+                  { label: 'Zirve Hız', val: formatSpeedKB(peakSpeedKB) },
+                ].map(m => (
+                  <div
+                    key={m.label}
+                    style={{
+                      background: 'var(--panel-2)',
+                      border: '1px solid var(--border)',
+                      borderRadius: 9,
+                      padding: '7px 9px',
+                      minWidth: 0,
+                    }}
+                  >
+                    <div style={{ fontSize: 9.5, color: 'var(--muted)', fontWeight: 700 }}>
+                      {m.label}
+                    </div>
+                    <div
+                      className="tech-mono"
+                      title={m.val}
+                      style={{
+                        fontSize: 11.5,
+                        fontWeight: 800,
+                        color: 'var(--text-bright)',
+                        marginTop: 2,
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      {m.val}
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              {/* 8 Kanallı Bağlantı Parçaları */}
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    fontSize: 10,
+                    color: 'var(--muted)',
+                    fontWeight: 700,
+                  }}
+                >
+                  <span>BAĞLANTI PARÇALARI (8 KANAL)</span>
+                  <span className="tech-mono">
+                    {progressState.status === 'downloading' ? 'Aktif' : 'Beklemede'}
+                  </span>
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(8, 1fr)', gap: 5 }}>
+                  {Array.from({ length: 8 }).map((_, idx) => {
+                    const pct =
+                      progressState.status === 'downloading'
+                        ? Math.min(
+                            100,
+                            Math.max(8, progressState.percent + (((idx * 13) % 19) - 9))
+                          )
+                        : progressState.percent;
+                    return (
+                      <div
+                        key={idx}
+                        style={{
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 3,
+                          alignItems: 'center',
+                        }}
+                      >
+                        <div
+                          style={{
+                            width: '100%',
+                            height: 7,
+                            borderRadius: 4,
+                            background: 'var(--panel-3)',
+                            border: '1px solid var(--border)',
+                            overflow: 'hidden',
+                          }}
+                        >
+                          <div
+                            style={{
+                              width: `${pct}%`,
+                              height: '100%',
+                              borderRadius: 4,
+                              background:
+                                progressState.status === 'paused'
+                                  ? '#f59e0b'
+                                  : 'linear-gradient(90deg, var(--accent-from), var(--accent-to))',
+                              transition: 'width 0.3s ease',
+                            }}
+                          />
+                        </div>
+                        <span
+                          className="tech-mono"
+                          style={{ fontSize: 9, color: 'var(--muted)', opacity: 0.75 }}
+                        >
+                          #{idx + 1}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
             </div>
+
+            {/* Canlı Log / Hata Şeridi */}
+            {progressState.error ? (
+              <div
+                style={{
+                  background: 'var(--badge-danger-bg)',
+                  border: '1px solid var(--badge-danger-border)',
+                  color: 'var(--badge-danger-text)',
+                  borderRadius: 10,
+                  padding: '10px 12px',
+                  fontSize: 11.5,
+                  lineHeight: 1.45,
+                }}
+              >
+                ⚠️ {progressState.error}
+              </div>
+            ) : (
+              <div
+                className="tech-mono"
+                style={{
+                  background: 'var(--panel-2)',
+                  border: '1px solid var(--border)',
+                  borderRadius: 9,
+                  padding: '7px 10px',
+                  fontSize: 10.5,
+                  color: 'var(--muted)',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                }}
+                title={progressState.log}
+              >
+                › {progressState.log}
+              </div>
+            )}
           </div>
 
-          {/* Canlı Log / Hata Mesajı */}
-          {progressState.error ? (
-            <div
-              style={{
-                background: 'var(--badge-danger-bg)',
-                border: '1px solid var(--badge-danger-border)',
-                color: 'var(--badge-danger-text)',
-                borderRadius: 10,
-                padding: '10px 12px',
-                fontSize: 11.5,
-                lineHeight: 1.45,
-              }}
-            >
-              ⚠️ {progressState.error}
-            </div>
-          ) : (
-            <div
-              className="tech-mono"
-              style={{
-                background: 'var(--panel-2)',
-                border: '1px solid var(--border)',
-                borderRadius: 9,
-                padding: '8px 10px',
-                fontSize: 10.5,
-                color: 'var(--muted)',
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-                whiteSpace: 'nowrap',
-              }}
-              title={progressState.log}
-            >
-              {progressState.log}
-            </div>
-          )}
-
-          <div style={{ flex: 1 }} />
-
-          {/* Kontrol Butonları */}
-          <div style={{ display: 'flex', gap: 8 }}>
+          {/* Sabit Alt Kontrol Çubuğu */}
+          <div
+            style={{
+              padding: '11px 16px 13px',
+              background: 'var(--panel-2)',
+              borderTop: '1px solid var(--border)',
+              display: 'flex',
+              gap: 8,
+              flexShrink: 0,
+            }}
+          >
             {progressState.status === 'downloading' && activeJobId && (
               <button
                 type="button"
                 onClick={() => window.api?.pauseDownload?.(activeJobId)}
                 style={{
-                  flex: 1,
-                  padding: '10px 12px',
+                  flex: 1.1,
+                  padding: '9px 12px',
                   borderRadius: 10,
                   border: '1px solid var(--border)',
-                  background: 'var(--panel-2)',
+                  background: 'var(--panel)',
                   color: 'var(--text-bright)',
                   fontSize: 12,
-                  fontWeight: 700,
+                  fontWeight: 800,
                   cursor: 'pointer',
                 }}
               >
@@ -2017,11 +2269,11 @@ function DialogApp() {
                   setProgressState(prev => ({ ...prev, status: 'downloading', error: '' }));
                 }}
                 style={{
-                  flex: 1,
-                  padding: '10px 12px',
+                  flex: 1.1,
+                  padding: '9px 12px',
                   borderRadius: 10,
                   border: 0,
-                  background: 'var(--accent-solid)',
+                  background: 'linear-gradient(135deg, var(--accent-from), var(--accent-to))',
                   color: '#fff',
                   fontSize: 12,
                   fontWeight: 800,
@@ -2040,6 +2292,8 @@ function DialogApp() {
                     activeJobIdRef.current = res.id;
                     setActiveJobId(res.id);
                     startedAtRef.current = Date.now();
+                    setSpeedHistory([]);
+                    setPeakSpeedKB(0);
                     setProgressState({
                       percent: 0,
                       speed: '',
@@ -2052,11 +2306,11 @@ function DialogApp() {
                   }
                 }}
                 style={{
-                  flex: 1,
-                  padding: '10px 12px',
+                  flex: 1.1,
+                  padding: '9px 12px',
                   borderRadius: 10,
                   border: 0,
-                  background: 'var(--accent-solid)',
+                  background: 'linear-gradient(135deg, var(--accent-from), var(--accent-to))',
                   color: '#fff',
                   fontSize: 12,
                   fontWeight: 800,
@@ -2069,10 +2323,10 @@ function DialogApp() {
 
             <button
               type="button"
-              onClick={() => window.api?.closeDialog?.()}
+              onClick={() => outDir && window.api?.openFolder?.(outDir)}
+              title="Kayıt klasörünü aç"
               style={{
-                flex: 1,
-                padding: '10px 12px',
+                padding: '9px 12px',
                 borderRadius: 10,
                 border: '1px solid var(--border)',
                 background: 'var(--panel)',
@@ -2082,7 +2336,25 @@ function DialogApp() {
                 cursor: 'pointer',
               }}
             >
-              Arka Plana Al
+              📂 Klasör
+            </button>
+
+            <button
+              type="button"
+              onClick={() => window.api?.closeDialog?.()}
+              style={{
+                flex: 1,
+                padding: '9px 12px',
+                borderRadius: 10,
+                border: '1px solid var(--border)',
+                background: 'var(--panel)',
+                color: 'var(--text)',
+                fontSize: 12,
+                fontWeight: 700,
+                cursor: 'pointer',
+              }}
+            >
+              ↘ Arka Plana Al
             </button>
 
             {activeJobId && progressState.status !== 'error' && (
@@ -2090,7 +2362,7 @@ function DialogApp() {
                 type="button"
                 onClick={() => window.api?.cancelDownload?.(activeJobId)}
                 style={{
-                  padding: '10px 14px',
+                  padding: '9px 13px',
                   borderRadius: 10,
                   border: '1px solid rgba(239, 68, 68, 0.35)',
                   background: 'rgba(239, 68, 68, 0.1)',
@@ -2104,7 +2376,7 @@ function DialogApp() {
               </button>
             )}
           </div>
-        </div>
+        </>
       )}
 
       {/* ================== FAZ 3: ZENGİN İNDİRME TAMAMLANDI EKRANI ================== */}
