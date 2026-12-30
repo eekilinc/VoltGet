@@ -107,16 +107,19 @@ export function createDialogWindowFactory(deps: {
       win.loadFile(path.join(deps.dirname, '../renderer/download-dialog.html'));
     }
 
+    let shownOnce = false;
     const showWindow = () => {
+      if (shownOnce) return;
       const w = deps.getDialogWindow();
       if (w && !w.isDestroyed()) {
+        shownOnce = true;
         focusDialog(w);
         w.webContents.send('show-download-dialog', deps.getLastData() || sniffData);
       }
     };
 
     win.once('ready-to-show', showWindow);
-    win.webContents.on('did-finish-load', showWindow);
+    win.webContents.once('did-finish-load', showWindow);
     setTimeout(showWindow, 400);
     win.on('closed', () => {
       deps.setDialogWindow(null);

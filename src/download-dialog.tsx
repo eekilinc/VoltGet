@@ -100,6 +100,8 @@ function extractCleanTitle(d: any): string {
 
 function DialogApp() {
   const [phase, setPhase] = useState<DialogPhase>('setup');
+  const phaseRef = useRef<DialogPhase>('setup');
+  const activeRequestKeyRef = useRef<string>('');
   const [data, setData] = useState<any>(null);
   const [siteProfile, setSiteProfile] = useState<SiteProfile>('hls');
   const [videoFormats, setVideoFormats] = useState<any[]>([]);
@@ -175,6 +177,10 @@ function DialogApp() {
     message: string;
     ok?: boolean;
   }>({ loading: false, message: '' });
+
+  useEffect(() => {
+    phaseRef.current = phase;
+  }, [phase]);
 
   // Tema senkronizasyonu
   useEffect(() => {
@@ -316,7 +322,36 @@ function DialogApp() {
 
   const applyData = (d: any) => {
     if (!d) return;
-    // Yeni bir indirme talebi geldiyse kurulum fazına dön
+    const rawUrl = normalizeToMasterPlaylist(d.url || '');
+    const pageUrl = d.pageUrl || rawUrl;
+    const incomingKey = String(d.sniffId || rawUrl || pageUrl);
+    const isSameRequest = Boolean(incomingKey && incomingKey === activeRequestKeyRef.current);
+
+    // İndirme zaten başlatıldıysa (progress/done fazı) aynı URL için geç gelen analiz/pencere olaylarını yoksay!
+    if (isSameRequest && (phaseRef.current !== 'setup' || startingRef.current)) {
+      return;
+    }
+
+    // Aynı istek için arka plandan sadece format/analiz zenginleştirmesi geldiyse kullanıcının düzenlediği dosya adını/klasörü sıfırlama!
+    if (isSameRequest && phaseRef.current === 'setup') {
+      const preferredFmt = d.selectedFormatId || d.formatId || '';
+      if (d.formats && Array.isArray(d.formats) && d.formats.length > 0) {
+        processParsedFormats(d.formats, d.videoFormats, preferredFmt);
+      }
+      if (Array.isArray(d.subtitles) && d.subtitles.length > 0) setSubtitlesList(d.subtitles);
+      if (Array.isArray(d.audioLanguages) && d.audioLanguages.length > 0) {
+        setAudioLanguages(d.audioLanguages);
+      }
+      if (d.thumbnail) {
+        setData((prev: any) => (prev ? { ...prev, thumbnail: d.thumbnail } : prev));
+      }
+      if (d.loading === false) setLoading(false);
+      return;
+    }
+
+    // Yeni bir indirme talebi geldi — kurulum fazına temiz geçiş yap
+    activeRequestKeyRef.current = incomingKey;
+    phaseRef.current = 'setup';
     setPhase('setup');
     setActiveJobId(null);
     activeJobIdRef.current = null;
@@ -327,8 +362,6 @@ function DialogApp() {
     startingRef.current = false;
     setStarting(false);
 
-    const rawUrl = normalizeToMasterPlaylist(d.url || '');
-    const pageUrl = d.pageUrl || rawUrl;
     const profile = detectSiteProfile(rawUrl, pageUrl, d.filename);
     setSiteProfile(profile);
 
@@ -489,16 +522,18 @@ function DialogApp() {
           log: result.queued ? 'Kuyrukta bekliyor...' : 'İndirme başlatılıyor...',
           error: '',
         });
+        phaseRef.current = 'progress';
         setPhase('progress');
         startingRef.current = false;
         setStarting(false);
         return;
       }
 
-      setTimeout(() => {
-        if (window.api?.closeDialog) window.api.closeDialog();
-        else window.close();
-      }, 220);
+      if (window.api?.closeDialog) {
+        await window.api.closeDialog();
+      } else {
+        window.close();
+      }
     } catch (err: any) {
       startingRef.current = false;
       setStarting(false);
@@ -555,6 +590,7 @@ function DialogApp() {
   const applyDataEvent = useEventCallback(applyData);
   const handleStartEvent = useEventCallback(handleStart);
 
+  // Pencere ilk açıldığında varsayılan klasörü ve indirme verisini YALNIZCA 1 KEZ yükle
   useEffect(() => {
     window.api?.getDefaultDir?.().then((dir: string) => {
       if (dir) {
@@ -571,15 +607,17 @@ function DialogApp() {
       if (d) applyDataEvent(d);
     });
     const timer = setTimeout(() => setLoading(false), 6000);
+    return () => {
+      clearTimeout(timer);
+      if (typeof cleanup === 'function') cleanup();
+    };
+  }, [applyDataEvent]);
 
+  // Klavye kısayolları (Enter = indir, Esc = kapat)
+  useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (phase === 'progress') {
-          // İndirme arka planda devam ederken pencereyi kapat
-          window.api?.closeDialog?.();
-        } else {
-          window.api?.closeDialog?.();
-        }
+        window.api?.closeDialog?.();
       } else if (
         e.key === 'Enter' &&
         !e.shiftKey &&
@@ -590,12 +628,8 @@ function DialogApp() {
       }
     };
     window.addEventListener('keydown', handleKeyDown);
-    return () => {
-      clearTimeout(timer);
-      window.removeEventListener('keydown', handleKeyDown);
-      if (typeof cleanup === 'function') cleanup();
-    };
-  }, [applyDataEvent, handleStartEvent, phase]);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [handleStartEvent, phase]);
 
   const handleComputeDoneHash = async () => {
     if (!doneInfo?.filePath || hashState.loading) return;
